@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: abugnais/ai-review-workflow/.github/workflows/review.yml@<COMMIT_SHA>
+    uses: abugnais-org/ai-review-workflow/.github/workflows/review.yml@<COMMIT_SHA>
     with:
       reviewer_ref: <COMMIT_SHA>
     secrets:

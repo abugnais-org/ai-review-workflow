@@ -39,7 +39,7 @@ jobs:
           exit 1
       - uses: actions/checkout@v4
         with:
-          repository: abugnais/ai-review-workflow
+          repository: abugnais-org/ai-review-workflow
           ref: ${{ inputs.reviewer_ref }}
           path: .ai-reviewer
           persist-credentials: false
