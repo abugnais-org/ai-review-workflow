@@ -1,0 +1,55 @@
+name: AI Review
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: OpenCode model to use for the review.
+        type: string
+        required: false
+        default: deepseek-v4.1-flash
+      reject_forks:
+        description: Reject pull requests from forks of the caller repository.
+        type: boolean
+        required: false
+        default: true
+      reviewer_ref:
+        description: Commit SHA of abugnais/ai-review-workflow to check out the reviewer script from.
+        type: string
+        required: true
+    secrets:
+      OPENCODE_API_KEY:
+        description: OpenCode API key used to call DeepSeek.
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  ai-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reject fork pull requests
+        if: inputs.reject_forks && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::AI review is limited to branches in this repository."
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          repository: abugnais/ai-review-workflow
+          ref: ${{ inputs.reviewer_ref }}
+          path: .ai-reviewer
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - name: Run DeepSeek review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_MODEL: ${{ inputs.model }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .ai-reviewer/scripts/ai_review.py
