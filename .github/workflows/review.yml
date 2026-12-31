@@ -14,7 +14,7 @@ on:
         required: false
         default: true
       reviewer_ref:
-        description: Commit SHA of abugnais/ai-review-workflow to check out the reviewer script from.
+        description: Commit SHA of abugnais-org/ai-review-workflow to check out the reviewer script from.
         type: string
         required: true
     secrets:
