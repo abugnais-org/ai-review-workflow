@@ -34,7 +34,10 @@ jobs:
 
 Then:
 
-1. Add an `OPENCODE_API_KEY` repository Actions secret in the caller repo.
+1. Add an `OPENCODE_API_KEY` secret in the caller repo, or once at the organization level with access to your repositories (recommended when reusing across repos):
+   ```bash
+   gh secret set OPENCODE_API_KEY --org <org> --visibility all
+   ```
 2. On public repositories, add a repository Actions policy allowing `pull_request_target` for `.github/workflows/ai-review.yml` (GitHub blocks it by default since December 2026).
 3. Protect the default branch, require pull requests, and require the AI review status check.
 4. Pin both `@<COMMIT_SHA>` and `reviewer_ref` to the same reviewed commit SHA of this repository.
