@@ -148,7 +148,7 @@ def _call_model(
         },
         payload=payload,
         opener=opener,
-        timeout=120,
+        timeout=300,
     )
     choices = response.get("choices") if isinstance(response, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
