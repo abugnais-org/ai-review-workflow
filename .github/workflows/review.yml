@@ -37,16 +37,23 @@ jobs:
         run: |
           echo "::error::AI review is limited to branches in this repository."
           exit 1
+      - name: Skip Dependabot pull requests
+        if: github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]'
+        run: |
+          echo "Skipping AI review for Dependabot pull requests because repository secrets are unavailable."
       - uses: actions/checkout@v4
+        if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
         with:
           repository: abugnais-org/ai-review-workflow
           ref: ${{ inputs.reviewer_ref }}
           path: .ai-reviewer
           persist-credentials: false
       - uses: actions/setup-python@v5
+        if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
         with:
           python-version: "3.15"
       - name: Run DeepSeek review
+        if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}

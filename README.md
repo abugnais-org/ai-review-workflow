@@ -53,6 +53,7 @@ Then:
 - Runs on the caller's default-branch workflow via `pull_request_target`; it does not execute PR code.
 - Fetches PR metadata and changed files via the GitHub API (paginated), and fails closed if the diff exceeds 60,000 characters.
 - Treats unrecognized issue severities as high/blocking.
+- Skips Dependabot PRs with a passing check because GitHub does not provide repository secrets to Dependabot-triggered workflows.
 - Posts/updates a single PR comment marked with `<!-- ai-review -->`, and fails the check on requested changes or reviewer/API errors.
 
 ## Tests
