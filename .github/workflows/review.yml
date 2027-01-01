@@ -31,6 +31,9 @@ jobs:
   ai-review:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: Reject fork pull requests
         if: inputs.reject_forks && github.event.pull_request.head.repo.full_name != github.repository
