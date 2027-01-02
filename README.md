@@ -40,10 +40,8 @@ jobs:
     if: >
       (github.event_name == 'pull_request_review_comment' ||
        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) &&
-      github.event.comment.user.login != 'github-actions[bot]' &&
       github.event.comment.user.type != 'Bot' &&
-      (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
-       github.event.comment.user.login == (github.event.pull_request.user.login || github.event.issue.user.login))
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     uses: abugnais-org/ai-review-workflow/.github/workflows/reply.yml@<SHA>
     with:
       reviewer_ref: <SHA>
@@ -51,7 +49,7 @@ jobs:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
 ```
 
-Keep the workflow-level `concurrency` group in the caller template: per-PR serialization lives there, and only `pull_request_target` (review) events use `cancel-in-progress`, so a review run cancels an older review run on a new push. Reply events (`issue_comment`, `pull_request_review_comment`) use the same group but do not cancel in-progress runs — they queue behind a running review instead, so a comment can never cancel a required `ai-review / ai-review` check. The reusable workflows' jobs intentionally declare no `concurrency` block, because a job-level group matching the caller's top-level group is detected as a deadlock and cancels the run; do not reintroduce one when rolling out callers. The `ai-reply` caller-side `if` also restricts comment events to trusted authors (`OWNER`/`MEMBER`/`COLLABORATOR` or the PR author) before the secret-bearing reusable workflow is invoked; `reply.yml`/`reply_main` enforces the same trust check (and fork/bot/closed-PR skips) again in the script.
+Keep the workflow-level `concurrency` group in the caller template: per-PR serialization lives there, and only `pull_request_target` (review) events use `cancel-in-progress`, so a review run cancels an older review run on a new push. Reply events (`issue_comment`, `pull_request_review_comment`) use the same group but do not cancel in-progress runs — they queue behind a running review instead, so a comment can never cancel a required `ai-review / ai-review` check. The reusable workflows' jobs intentionally declare no `concurrency` block, because a job-level group matching the caller's top-level group is detected as a deadlock and cancels the run; do not reintroduce one when rolling out callers. The `ai-reply` caller-side `if` also restricts comment events to `author_association` in `OWNER`/`MEMBER`/`COLLABORATOR` (never fork-PR authors) before the secret-bearing reusable workflow is invoked; `reply_main` additionally enforces its trust check, fork skip (`reject_forks`), bot skip, and closed-PR skip in the script before any model call, and `reply.yml` checks out only this pinned workflow repository (never PR code).
 
 Then:
 
