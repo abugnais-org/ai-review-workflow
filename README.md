@@ -19,7 +19,7 @@ on:
     types: [created]
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: write
   issues: write
 
@@ -30,6 +30,12 @@ concurrency:
 jobs:
   ai-review:
     if: github.event_name == 'pull_request_target'
+    # contents: write is required for GITHUB_TOKEN to call resolveReviewThread;
+    # scoped to this job so ai-reply keeps read-only contents.
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     uses: abugnais-org/ai-review-workflow/.github/workflows/review.yml@<SHA>
     with:
       reviewer_ref: <SHA>
@@ -85,7 +91,7 @@ Both reusable workflows (`review.yml`, `reply.yml`) accept:
 - Skips Dependabot PRs with a passing check because GitHub does not provide repository secrets to Dependabot-triggered workflows.
 - Posts inline review comments as a single `COMMENT` review for issues that can be anchored to a diff line (each body marked with `<!-- ai-review:inline -->`). Bot-started inline threads stay open across review runs until resolved; new inline issues are not posted at positions that already have an open bot thread.
 - Includes open bot-started inline threads (each labelled `THREAD <root comment id>`) in the review prompt and does not re-raise issues already discussed there. The reviewer reports, in `resolved_threads`, the ids of threads whose raised issue is already fixed in the current diff (no human reply required).
-- On an approved review run, bot-started inline threads listed in `resolved_threads` are resolved automatically (GraphQL `resolveReviewThread`); threads whose issue is still outstanding (e.g. a skipped minor issue), human-started threads, and already-resolved threads are left open for the author to resolve manually. Resolution is best-effort and never changes the verdict or exit code. GitHub requires `contents: write` on `GITHUB_TOKEN` (in addition to `pull-requests: write`) for `resolveReviewThread`, which is why the caller template grants it; without it the resolve attempt logs a warning and threads stay open.
+- On an approved review run, bot-started inline threads listed in `resolved_threads` are resolved automatically (GraphQL `resolveReviewThread`); threads whose issue is still outstanding (e.g. a skipped minor issue), human-started threads, and already-resolved threads are left open for the author to resolve manually. Resolution is best-effort and never changes the verdict or exit code. GitHub requires `contents: write` on `GITHUB_TOKEN` (in addition to `pull-requests: write`) for `resolveReviewThread`, which is why the caller template grants `contents: write` on the `ai-review` job only (top-level/reply keep `contents: read`); without it the resolve attempt logs a warning and threads stay open.
 - Posts/updates the summary PR comment marked with `<!-- ai-review -->` for the approval status and any issues that are not inline, and fails the check on requested changes or reviewer/API errors.
 - Catches up on unanswered human replies in bot-started inline threads (best effort, capped by count and a wall-clock budget); these replies do not change the review check result.
 - OpenCode model calls retry up to 3 attempts with a short linear backoff on network/read timeouts and HTTP 408/429/5xx responses (e.g. an upstream 504); other client errors and empty/invalid responses are not retried.

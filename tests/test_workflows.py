@@ -53,4 +53,5 @@ class WorkflowFilesTest(unittest.TestCase):
         review = (ROOT / ".github/workflows/review.yml").read_text()
         self.assertIn("contents: write", review)
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("permissions:\n  contents: write\n  pull-requests: write\n  issues: write", readme)
+        self.assertIn("permissions:\n  contents: read\n  pull-requests: write\n  issues: write", readme)
+        self.assertIn("permissions:\n      contents: write\n      pull-requests: write\n      issues: write", readme)
