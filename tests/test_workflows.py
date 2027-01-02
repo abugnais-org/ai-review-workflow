@@ -64,3 +64,11 @@ class WorkflowFilesTest(unittest.TestCase):
             self.assertIn("actions/setup-python@v7", text)
             self.assertNotIn("actions/checkout@v4", text)
             self.assertNotIn("actions/setup-python@v5", text)
+
+    def test_self_review_caller_workflow_uses_local_reusable_workflows(self):
+        text = (ROOT / ".github/workflows/ai-review.yml").read_text()
+        for needle in ("pull_request_target", "issue_comment", "pull_request_review_comment",
+                       "uses: ./.github/workflows/review.yml", "uses: ./.github/workflows/reply.yml",
+                       "reviewer_ref: ${{ github.sha }}", "reject_forks: true",
+                       "OPENCODE_API_KEY", "permissions: {}"):
+            self.assertIn(needle, text)

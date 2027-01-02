@@ -1,0 +1,49 @@
+name: ai-review
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: ai-review-${{ github.event_name == 'pull_request_target' && 'review' || 'reply' }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+jobs:
+  ai-review:
+    if: github.event_name == 'pull_request_target'
+    # contents: write is required for GITHUB_TOKEN to call resolveReviewThread;
+    # scoped to this job so ai-reply keeps read-only contents.
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    uses: ./.github/workflows/review.yml
+    with:
+      reviewer_ref: ${{ github.sha }}
+      reject_forks: true
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+
+  ai-reply:
+    if: >
+      (github.event_name == 'pull_request_review_comment' ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    uses: ./.github/workflows/reply.yml
+    with:
+      reviewer_ref: ${{ github.sha }}
+      reject_forks: true
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
