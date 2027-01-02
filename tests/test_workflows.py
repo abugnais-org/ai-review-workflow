@@ -25,11 +25,11 @@ class WorkflowFilesTest(unittest.TestCase):
     def test_readme_caller_template_keeps_per_pr_concurrency(self):
         text = (ROOT / "README.md").read_text()
         self.assertIn(
-            "group: ai-review-${{ github.event.pull_request.number || "
-            "github.event.issue.number }}",
+            "group: ai-review-${{ github.event_name == 'pull_request_target' && 'review' || 'reply' }}-${{ github.event.pull_request.number || github.event.issue.number }}",
             text,
         )
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}", text)
+        self.assertIn("reject_forks: true", text)
 
     def test_readme_documents_new_triggers(self):
         text = (ROOT / "README.md").read_text()
