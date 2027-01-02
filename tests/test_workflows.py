@@ -33,7 +33,7 @@ class WorkflowFilesTest(unittest.TestCase):
 
     def test_readme_documents_new_triggers(self):
         text = (ROOT / "README.md").read_text()
-        for needle in ("issue_comment", "pull_request_review_comment", "reply.yml", "mention"):
+        for needle in ("issue_comment", "pull_request_review_comment", "reply.yml", "mention", "author_association"):
             self.assertIn(needle, text)
 
     def test_readme_caller_template_has_no_caller_guard_job(self):
