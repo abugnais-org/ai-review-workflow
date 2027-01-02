@@ -41,14 +41,14 @@ jobs:
         if: github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]'
         run: |
           echo "Skipping AI review for Dependabot pull requests because repository secrets are unavailable."
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
         with:
           repository: abugnais-org/ai-review-workflow
           ref: ${{ inputs.reviewer_ref }}
           path: .ai-reviewer
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
         with:
           python-version: "3.15"
