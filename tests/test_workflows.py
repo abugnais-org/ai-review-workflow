@@ -48,3 +48,9 @@ class WorkflowFilesTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 35", review)
         reply = (ROOT / ".github/workflows/reply.yml").read_text()
         self.assertIn("timeout-minutes: 20", reply)
+
+    def test_review_workflow_grants_contents_write_for_thread_resolution(self):
+        review = (ROOT / ".github/workflows/review.yml").read_text()
+        self.assertIn("contents: write", review)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("permissions:\n  contents: write\n  pull-requests: write\n  issues: write", readme)
