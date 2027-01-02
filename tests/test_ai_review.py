@@ -356,5 +356,37 @@ class AiReviewScriptTest(unittest.TestCase):
         self.assertIn("OPENCODE_API_KEY", stderr.getvalue())
 
 
+class DiffAnnotationTest(unittest.TestCase):
+    def setUp(self):
+        self.script = _load_script()
+
+    def test_build_diff_annotates_lines(self):
+        files = [{"filename": "a.py", "status": "modified",
+                  "patch": "@@ -1,3 +1,4 @@\n context\n-removed\n+added one\n+added two\n"}]
+        diff = self.script.build_diff(files)
+        self.assertIn("@@ -1,3 +1,4 @@", diff)
+        self.assertIn("     1 context", diff)
+        self.assertIn("-    2 removed", diff)
+        self.assertIn("+    2 added one", diff)
+        self.assertIn("+    3 added two", diff)
+
+    def test_diff_line_positions_parses_hunks_and_edge_cases(self):
+        files = [
+            {"filename": "a.py", "patch": "@@ -1,3 +1,4 @@\n context\n-removed\n+added one\n+added two\n"},
+            {"filename": "b.py", "patch": "@@ -5 +5 @@\n-old\n+new\n\\ No newline at end of file\n"},
+            {"filename": "c.py", "patch": "@@ -1,2 +1,2 @@\r\n ctx\r\n-x\r\n+y\r\n"},
+            {"filename": "img.png", "status": "added"},
+            {"filename": "empty.py", "patch": ""},
+        ]
+        positions = self.script.diff_line_positions(files)
+        self.assertEqual(positions["a.py"],
+                         {("RIGHT", 1), ("LEFT", 1), ("LEFT", 2), ("RIGHT", 2), ("RIGHT", 3)})
+        self.assertEqual(positions["b.py"], {("RIGHT", 5), ("LEFT", 5)})
+        self.assertEqual(positions["c.py"],
+                         {("RIGHT", 1), ("LEFT", 1), ("LEFT", 2), ("RIGHT", 2)})
+        self.assertNotIn("img.png", positions)
+        self.assertNotIn("empty.py", positions)
+
+
 if __name__ == "__main__":
     unittest.main()

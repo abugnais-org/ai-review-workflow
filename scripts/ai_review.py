@@ -160,6 +160,45 @@ def _call_model(
     return content.strip()
 
 
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
+)
+
+
+def _annotate_patch(patch: str) -> str:
+    lines: list[str] = []
+    old_no: int | None = None
+    new_no: int | None = None
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            match = _HUNK_HEADER_RE.match(line)
+            if match:
+                old_no = int(match.group(1))
+                new_no = int(match.group(3))
+            else:
+                old_no = None
+                new_no = None
+            lines.append(line)
+            continue
+        if line.startswith("\\"):
+            lines.append(line)
+            continue
+        if old_no is None or new_no is None:
+            lines.append(line)
+            continue
+        if line.startswith("+"):
+            lines.append(f"+{new_no:>5} {line[1:]}")
+            new_no += 1
+        elif line.startswith("-"):
+            lines.append(f"-{old_no:>5} {line[1:]}")
+            old_no += 1
+        else:
+            lines.append(f" {new_no:>5} {line[1:]}")
+            old_no += 1
+            new_no += 1
+    return "\n".join(lines)
+
+
 def build_diff(files: list[dict]) -> str:
     parts: list[str] = []
     for entry in files:
@@ -169,11 +208,52 @@ def build_diff(files: list[dict]) -> str:
         status = str(entry.get("status") or "modified")
         patch = entry.get("patch")
         if isinstance(patch, str) and patch.strip():
-            body = patch
+            body = _annotate_patch(patch)
         else:
             body = "[binary or large diff omitted]"
         parts.append(f"--- {name} ({status})\n{body}")
     return "\n\n".join(parts)
+
+
+def diff_line_positions(files: list[dict]) -> dict[str, set[tuple[str, int]]]:
+    result: dict[str, set[tuple[str, int]]] = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        patch = entry.get("patch")
+        if not isinstance(patch, str) or not patch.strip():
+            continue
+        name = str(entry.get("filename") or "unknown")
+        positions: set[tuple[str, int]] = set()
+        old_no: int | None = None
+        new_no: int | None = None
+        for line in patch.splitlines():
+            if line.startswith("@@"):
+                match = _HUNK_HEADER_RE.match(line)
+                if match:
+                    old_no = int(match.group(1))
+                    new_no = int(match.group(3))
+                else:
+                    old_no = None
+                    new_no = None
+                continue
+            if line.startswith("\\"):
+                continue
+            if old_no is None or new_no is None:
+                continue
+            if line.startswith("+"):
+                positions.add(("RIGHT", new_no))
+                new_no += 1
+            elif line.startswith("-"):
+                positions.add(("LEFT", old_no))
+                old_no += 1
+            else:
+                positions.add(("RIGHT", new_no))
+                positions.add(("LEFT", old_no))
+                old_no += 1
+                new_no += 1
+        result[name] = positions
+    return result
 
 
 def build_prompt(
