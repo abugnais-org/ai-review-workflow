@@ -40,6 +40,9 @@ class AiReviewScriptTest(unittest.TestCase):
 
     def setUp(self):
         self.script = _load_script()
+        sleep_patch = patch.object(self.script.time, "sleep", lambda seconds: None)
+        sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
 
     def _reply_env(self, **overrides):
         env = {
@@ -82,6 +85,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 if isinstance(response, BaseException):
                     raise response
                 return _FakeResponse(response)
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         return fake_opener
@@ -193,6 +198,8 @@ class AiReviewScriptTest(unittest.TestCase):
                         ]
                     }
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -255,6 +262,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -334,6 +343,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -385,6 +396,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse({"id": 3})
             if url == self.script.OPENCODE_CHAT_URL:
                 raise self.script.URLError("boom")
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -486,39 +499,88 @@ class AiReviewScriptTest(unittest.TestCase):
             {"out of range", "no line", "unknown file"},
         )
 
-    def test_delete_stale_inline_threads_deletes_unanswered_and_keeps_replied(
-        self,
-    ):
+    def test_fetch_review_threads_maps_roots_and_paginates(self):
         requests = []
 
         def fake_opener(req, timeout=0):
-            data = req.data.decode("utf-8") if req.data else ""
-            requests.append((req.get_method(), req.full_url, data))
-            if req.get_method() == "DELETE":
-                return _FakeResponse({})
-            raise AssertionError(req.full_url)
+            payload = json.loads(req.data.decode("utf-8")) if req.data else {}
+            requests.append(payload)
+            if len(requests) == 1:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                    "nodes": [
+                        {"id": "PRRT_1", "isResolved": False, "comments": {"nodes": [{"databaseId": 101}]}},
+                        {"id": "PRRT_2", "isResolved": True, "comments": {"nodes": [{"databaseId": 102}]}},
+                    ],
+                }}}}})
+            return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"id": "PRRT_3", "isResolved": False, "comments": {"nodes": [{"databaseId": 103}]}}],
+            }}}}})
 
-        existing = [
-            {"id": 10, "body": "old\n\n<!-- ai-review:inline -->",
-             "user": {"login": "github-actions[bot]", "type": "Bot"},
-             "path": "a.py", "line": 2, "side": "RIGHT"},
-            {"id": 20, "body": "kept\n\n<!-- ai-review:inline -->",
-             "user": {"login": "github-actions[bot]", "type": "Bot"},
-             "path": "a.py", "line": 3, "side": "RIGHT"},
-            {"id": 21, "in_reply_to_id": 20, "body": "I'll fix",
-             "user": {"login": "alice", "type": "User"}},
-        ]
-        self.script.delete_stale_inline_threads(
-            base_url="https://api.github.com/repos/o/r",
-            number="7",
-            token="t",
-            existing_comments=existing,
-            opener=fake_opener,
+        threads = self.script.fetch_review_threads(
+            repo="owner/repo", number="7", token="t", opener=fake_opener
         )
         self.assertEqual(
-            requests,
-            [("DELETE", "https://api.github.com/repos/o/r/pulls/comments/10", "")],
+            threads,
+            {
+                101: {"thread_id": "PRRT_1", "is_resolved": False},
+                102: {"thread_id": "PRRT_2", "is_resolved": True},
+                103: {"thread_id": "PRRT_3", "is_resolved": False},
+            },
         )
+        self.assertEqual(requests[0]["variables"], {"owner": "owner", "name": "repo", "number": 7})
+        self.assertEqual(requests[1]["variables"]["after"], "c1")
+
+    def test_resolve_addressed_threads_resolves_only_listed_open_bot_threads(self):
+        resolved = []
+
+        def fake_opener(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            if "resolveReviewThread" in payload["query"]:
+                resolved.append(payload["variables"]["threadId"])
+                return _FakeResponse({"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}})
+            return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [
+                    {"id": "PRRT_1", "isResolved": False, "comments": {"nodes": [{"databaseId": 101}]}},
+                    {"id": "PRRT_2", "isResolved": False, "comments": {"nodes": [{"databaseId": 102}]}},
+                    {"id": "PRRT_3", "isResolved": True, "comments": {"nodes": [{"databaseId": 103}]}},
+                    {"id": "PRRT_H", "isResolved": False, "comments": {"nodes": [{"databaseId": 201}]}},
+                ],
+            }}}}})
+
+        review_comments = [
+            {"id": 101, "body": "x\n\n<!-- ai-review:inline -->", "user": {"login": "github-actions[bot]"}},
+            {"id": 102, "body": "y\n\n<!-- ai-review:inline -->", "user": {"login": "github-actions[bot]"}},
+            {"id": 103, "body": "z\n\n<!-- ai-review:inline -->", "user": {"login": "github-actions[bot]"}},
+            {"id": 201, "body": "human", "user": {"login": "alice"}},
+        ]
+        self.script.resolve_addressed_threads(
+            repo="owner/repo", number="7", token="t", review_comments=review_comments,
+            resolved_thread_ids=[101, 102, 103, 201, 999], opener=fake_opener,
+        )
+        self.assertEqual(resolved, ["PRRT_1", "PRRT_2"])
+
+    def test_resolve_addressed_threads_warns_on_mutation_failure(self):
+        def fake_opener(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            if "resolveReviewThread" in payload["query"]:
+                raise self.script.URLError("boom")
+            return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [{"id": "PRRT_1", "isResolved": False, "comments": {"nodes": [{"databaseId": 101}]}}],
+            }}}}})
+
+        review_comments = [
+            {"id": 101, "body": "x\n\n<!-- ai-review:inline -->", "user": {"login": "github-actions[bot]"}},
+        ]
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            self.script.resolve_addressed_threads(
+                repo="owner/repo", number="7", token="t", review_comments=review_comments,
+                resolved_thread_ids=[101], opener=fake_opener,
+            )
+        self.assertIn("Warning", stderr.getvalue())
 
     def test_post_inline_review_posts_review_only(self):
         requests = []
@@ -551,9 +613,7 @@ class AiReviewScriptTest(unittest.TestCase):
         self.assertEqual((c["path"], c["line"], c["side"]), ("a.py", 3, "RIGHT"))
         self.assertIn("<!-- ai-review:inline -->", c["body"])
 
-    def test_main_deletes_stale_inline_thread_when_no_new_inline_issues(
-        self,
-    ):
+    def test_main_keeps_open_bot_thread_when_no_new_inline_issues(self):
         requests = []
         review_json = json.dumps(
             {"approved": True, "summary": "Fixed now.", "issues": []}
@@ -580,18 +640,10 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse({"title": "Fix", "body": ""})
             if path.endswith("/pulls/7/files"):
                 return _FakeResponse(
-                    [
-                        {
-                            "filename": "a.py",
-                            "status": "modified",
-                            "patch": "@@ -1,1 +1,2 @@\n ctx\n+new",
-                        }
-                    ]
+                    [{"filename": "a.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n ctx\n+new"}]
                 )
             if path.endswith("/pulls/7/comments") and method == "GET":
                 return _FakeResponse(existing_comments)
-            if path.endswith("/pulls/comments/10") and method == "DELETE":
-                return _FakeResponse({})
             if path.endswith("/pulls/7/reviews") and method == "POST":
                 raise AssertionError("no new review should be posted")
             if path.endswith("/issues/7/comments") and method == "GET":
@@ -602,6 +654,11 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"id": "PRRT_10", "isResolved": False, "comments": {"nodes": [{"databaseId": 10}]}}],
+                }}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -617,19 +674,11 @@ class AiReviewScriptTest(unittest.TestCase):
             code = self.script.main(env=env, opener=fake_opener)
 
         self.assertEqual(code, 0, stderr.getvalue())
-        self.assertEqual(
-            [
-                (method, url)
-                for method, url, _ in requests
-                if method == "DELETE"
-            ],
-            [
-                (
-                    "DELETE",
-                    "https://api.github.com/repos/owner/repo/pulls/comments/10",
-                )
-            ],
-        )
+        self.assertEqual([r for r in requests if r[0] == "DELETE"], [])
+        model_requests = [
+            data for method, url, data in requests if url == self.script.OPENCODE_CHAT_URL
+        ]
+        self.assertIn("THREAD 10:", model_requests[0])
         summary_posts = [
             data
             for method, url, data in requests
@@ -681,6 +730,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -781,6 +832,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -861,6 +914,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -1014,6 +1069,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": content}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -1141,6 +1198,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     {"choices": [{"message": {"content": review_json}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -1277,11 +1336,13 @@ class AiReviewScriptTest(unittest.TestCase):
                     return _FakeResponse(
                         {"choices": [{"message": {"content": review_json}}]}
                     )
-                if len(model_requests) == 2:
+                if len(model_requests) <= 4:
                     raise self.script.URLError("boom")
                 return _FakeResponse(
                     {"choices": [{"message": {"content": "ok"}}]}
                 )
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             raise AssertionError(f"unexpected request: {method} {url}")
 
         env = {
@@ -1707,7 +1768,7 @@ class AiReviewScriptTest(unittest.TestCase):
             404,
             "Not Found",
             None,
-            io.BytesIO(b"{}"),
+            None,
         )
         requests = []
         opener = self._reply_opener(
@@ -1732,7 +1793,7 @@ class AiReviewScriptTest(unittest.TestCase):
             404,
             "Not Found",
             None,
-            io.BytesIO(b"{}"),
+            None,
         )
         requests = []
         opener = self._reply_opener(
@@ -1766,7 +1827,7 @@ class AiReviewScriptTest(unittest.TestCase):
             404,
             "Not Found",
             None,
-            io.BytesIO(b"{}"),
+            None,
         )
         with self.assertRaises(self.script.GitHubHttpError) as ctx:
             self.script._http_json(
@@ -1875,6 +1936,298 @@ class AiReviewScriptTest(unittest.TestCase):
             self.assertIn("bogus", stderr.getvalue())
             reply.assert_called_once()
             review.assert_called_once()
+
+
+    def test_call_model_retries_timeout_then_succeeds(self):
+        attempts = 0
+        sleeps = []
+
+        def fake_opener(req, timeout=0):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise self.script.URLError("timed out")
+            return _FakeResponse({"choices": [{"message": {"content": "done"}}]})
+
+        out = self.script._call_model(
+            "p", api_key="k", model="m", opener=fake_opener, sleep_fn=sleeps.append
+        )
+        self.assertEqual(out, "done")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sleeps, [self.script.MODEL_RETRY_BACKOFF_SECONDS])
+
+    def test_call_model_retries_504_then_succeeds(self):
+        attempts = 0
+        sleeps = []
+
+        def fake_opener(req, timeout=0):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise self.script.HTTPError(
+                    req.full_url, 504, "Gateway Timeout", {}, None
+                )
+            return _FakeResponse({"choices": [{"message": {"content": "done"}}]})
+
+        out = self.script._call_model(
+            "p", api_key="k", model="m", opener=fake_opener, sleep_fn=sleeps.append
+        )
+        self.assertEqual(out, "done")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sleeps, [self.script.MODEL_RETRY_BACKOFF_SECONDS])
+
+    def test_call_model_does_not_retry_non_retryable_http_error(self):
+        attempts = 0
+        sleeps = []
+
+        def fake_opener(req, timeout=0):
+            nonlocal attempts
+            attempts += 1
+            raise self.script.HTTPError(
+                req.full_url, 401, "Unauthorized", {}, None
+            )
+
+        with self.assertRaises(self.script.GitHubHttpError):
+            self.script._call_model(
+                "p", api_key="k", model="m", opener=fake_opener, sleep_fn=sleeps.append
+            )
+        self.assertEqual(attempts, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_call_model_gives_up_after_max_attempts(self):
+        attempts = 0
+        sleeps = []
+
+        def fake_opener(req, timeout=0):
+            nonlocal attempts
+            attempts += 1
+            raise self.script.URLError("timed out")
+
+        with self.assertRaises(self.script.NetworkError):
+            self.script._call_model(
+                "p", api_key="k", model="m", opener=fake_opener, sleep_fn=sleeps.append
+            )
+        self.assertEqual(attempts, self.script.MAX_MODEL_ATTEMPTS)
+        self.assertEqual(sleeps, [2.0, 4.0])
+
+
+    def test_parse_review_accepts_and_coerces_resolved_threads(self):
+        raw = json.dumps(
+            {
+                "approved": True,
+                "summary": "ok",
+                "issues": [],
+                "resolved_threads": [12, "34", True, "x", -1, 0, 12],
+            }
+        )
+        review = self.script.parse_review(raw)
+        self.assertEqual(review["resolved_threads"], [12, 34])
+        bare = self.script.parse_review(
+            json.dumps({"approved": True, "summary": "ok", "issues": []})
+        )
+        self.assertEqual(bare["resolved_threads"], [])
+
+    def _thread_main_opener(
+        self,
+        requests,
+        review_json,
+        review_comments,
+        resolved_mutations,
+        graphql_nodes,
+        graphql_failure=False,
+    ):
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                if graphql_failure:
+                    raise self.script.URLError("graphql down")
+                payload = json.loads(data)
+                if "resolveReviewThread" in payload["query"]:
+                    resolved_mutations.append(payload["variables"]["threadId"])
+                    return _FakeResponse(
+                        {"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}}
+                    )
+                return _FakeResponse(
+                    {"data": {"repository": {"pullRequest": {"reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": graphql_nodes,
+                    }}}}}
+                )
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": "Details"})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse(
+                    [
+                        {
+                            "filename": "a.py",
+                            "status": "modified",
+                            "patch": "@@ -1,2 +1,3 @@\n ctx\n-old\n+new",
+                        }
+                    ]
+                )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse(review_comments)
+            if path.endswith("/pulls/7/reviews") and method == "POST":
+                return _FakeResponse({"id": 1})
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            if url == self.script.OPENCODE_CHAT_URL:
+                return _FakeResponse(
+                    {"choices": [{"message": {"content": review_json}}]}
+                )
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        return fake_opener
+
+    def test_main_approved_resolves_addressed_thread_and_leaves_skipped_open(self):
+        requests = []
+        resolved_mutations = []
+        review_comments = [
+            {"id": 101, "body": "fixed issue\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 1, "side": "RIGHT", "created_at": "t1"},
+            {"id": 102, "body": "skipped minor\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 2, "side": "RIGHT", "created_at": "t2"},
+        ]
+        review_json = json.dumps(
+            {"approved": True, "summary": "Good.", "issues": [], "resolved_threads": [101]}
+        )
+        graphql_nodes = [
+            {"id": "PRRT_101", "isResolved": False, "comments": {"nodes": [{"databaseId": 101}]}},
+            {"id": "PRRT_102", "isResolved": False, "comments": {"nodes": [{"databaseId": 102}]}},
+        ]
+        opener = self._thread_main_opener(
+            requests, review_json, review_comments, resolved_mutations, graphql_nodes
+        )
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with (
+            patch("sys.stdout", new=io.StringIO()),
+            patch("sys.stderr", new=io.StringIO()) as stderr,
+        ):
+            code = self.script.main(env=env, opener=opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(resolved_mutations, ["PRRT_101"])
+        model_data = [
+            data for method, url, data in requests if url == self.script.OPENCODE_CHAT_URL
+        ][0]
+        self.assertIn("THREAD 101:", model_data)
+        self.assertIn("THREAD 102:", model_data)
+
+    def test_main_rejected_does_not_resolve_threads(self):
+        requests = []
+        resolved_mutations = []
+        review_comments = [
+            {"id": 101, "body": "issue\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 1, "side": "RIGHT", "created_at": "t1"},
+        ]
+        review_json = json.dumps(
+            {
+                "approved": False,
+                "summary": "Nope.",
+                "issues": [{"file": "a.py", "severity": "high", "comment": "bad", "line": 2}],
+                "resolved_threads": [101],
+            }
+        )
+        graphql_nodes = [
+            {"id": "PRRT_101", "isResolved": False, "comments": {"nodes": [{"databaseId": 101}]}},
+        ]
+        opener = self._thread_main_opener(
+            requests, review_json, review_comments, resolved_mutations, graphql_nodes
+        )
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
+            code = self.script.main(env=env, opener=opener)
+        self.assertEqual(code, 1)
+        self.assertEqual(resolved_mutations, [])
+
+    def test_main_resolution_graphql_failure_keeps_exit_code(self):
+        requests = []
+        resolved_mutations = []
+        review_comments = [
+            {"id": 101, "body": "issue\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 1, "side": "RIGHT", "created_at": "t1"},
+        ]
+        review_json = json.dumps(
+            {"approved": True, "summary": "Good.", "issues": [], "resolved_threads": [101]}
+        )
+        opener = self._thread_main_opener(
+            requests, review_json, review_comments, resolved_mutations, [], graphql_failure=True
+        )
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with (
+            patch("sys.stdout", new=io.StringIO()),
+            patch("sys.stderr", new=io.StringIO()) as stderr,
+        ):
+            code = self.script.main(env=env, opener=opener)
+        self.assertEqual(code, 0)
+        self.assertIn("Warning", stderr.getvalue())
+
+    def test_main_suppresses_inline_issue_at_open_bot_thread_without_human_reply(self):
+        requests = []
+        resolved_mutations = []
+        review_comments = [
+            {"id": 10, "body": "still open\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 1, "side": "RIGHT", "created_at": "t1"},
+        ]
+        review_json = json.dumps(
+            {
+                "approved": True,
+                "summary": "Good.",
+                "issues": [
+                    {"file": "a.py", "severity": "medium", "comment": "dup issue", "line": 1, "side": "RIGHT"}
+                ],
+            }
+        )
+        graphql_nodes = [
+            {"id": "PRRT_10", "isResolved": False, "comments": {"nodes": [{"databaseId": 10}]}},
+        ]
+        opener = self._thread_main_opener(
+            requests, review_json, review_comments, resolved_mutations, graphql_nodes
+        )
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
+            code = self.script.main(env=env, opener=opener)
+        self.assertEqual(code, 0)
+        review_posts = [
+            (method, url) for method, url, _ in requests
+            if method == "POST" and url.endswith("/pulls/7/reviews")
+        ]
+        self.assertEqual(review_posts, [])
+        summary_posts = [
+            data for method, url, data in requests
+            if method == "POST" and url.endswith("/issues/7/comments")
+        ]
+        self.assertNotIn("dup issue", summary_posts[0])
 
 
 class DiffAnnotationTest(unittest.TestCase):

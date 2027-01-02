@@ -42,3 +42,9 @@ class WorkflowFilesTest(unittest.TestCase):
         self.assertNotIn("\n  guard:\n", text)
         review = (ROOT / ".github/workflows/review.yml").read_text()
         self.assertIn("Reject fork pull requests", review)
+
+    def test_workflow_timeouts_cover_model_retries(self):
+        review = (ROOT / ".github/workflows/review.yml").read_text()
+        self.assertIn("timeout-minutes: 35", review)
+        reply = (ROOT / ".github/workflows/reply.yml").read_text()
+        self.assertIn("timeout-minutes: 20", reply)
