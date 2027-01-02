@@ -56,3 +56,11 @@ class WorkflowFilesTest(unittest.TestCase):
         self.assertIn("permissions: {}", readme)
         self.assertIn("permissions:\n      contents: write\n      pull-requests: write\n      issues: write", readme)
         self.assertIn("permissions:\n      contents: read\n      pull-requests: write\n      issues: write", readme)
+
+    def test_workflows_use_node24_action_versions(self):
+        for name in ("review.yml", "reply.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text()
+            self.assertIn("actions/checkout@v7", text)
+            self.assertIn("actions/setup-python@v7", text)
+            self.assertNotIn("actions/checkout@v4", text)
+            self.assertNotIn("actions/setup-python@v5", text)
