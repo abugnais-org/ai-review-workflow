@@ -1768,6 +1768,22 @@ class ThreadHelpersTest(unittest.TestCase):
         self.assertFalse(self.script._is_bot_user({"login": "alice", "type": "User"}))
         self.assertFalse(self.script._is_bot_user(None))
 
+    def test_is_bot_user_treats_github_actions_login_prefix_as_bot(self):
+        self.assertTrue(
+            self.script._is_bot_user(
+                {"login": "github-actions", "type": "User"}
+            )
+        )
+        self.assertTrue(
+            self.script._is_bot_user({"login": "github-actions-bot"})
+        )
+        self.assertTrue(
+            self.script._is_bot_user({"login": "github-actions[bot]"})
+        )
+        self.assertFalse(
+            self.script._is_bot_user({"login": "not-github-actions"})
+        )
+
     def test_group_review_threads_and_bot_inline_threads(self):
         comments = [
             {"id": 1, "body": "Use helper.\n\n" + self.IM, "user": {"login": "github-actions[bot]", "type": "Bot"},

@@ -308,7 +308,7 @@ def _is_bot_user(user: dict | None) -> bool:
     if user.get("type") == "Bot":
         return True
     login = str(user.get("login") or "")
-    return login.endswith("[bot]")
+    return login.startswith("github-actions") or login.endswith("[bot]")
 
 
 def _is_bot_comment(comment: dict) -> bool:
