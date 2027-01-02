@@ -355,6 +355,30 @@ class AiReviewScriptTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("OPENCODE_API_KEY", stderr.getvalue())
 
+    def test_parse_review_accepts_and_coerces_line_and_side(self):
+        raw = json.dumps({"approved": True, "summary": "ok", "issues": [
+            {"file": "a.py", "severity": "low", "comment": "x", "line": "42", "side": "left"},
+            {"file": "a.py", "severity": "low", "comment": "y", "line": 7},
+            {"file": "a.py", "severity": "low", "comment": "z", "line": "nope"},
+            {"file": "a.py", "severity": "low", "comment": "w", "line": 0},
+            {"file": "a.py", "severity": "low", "comment": "b", "line": True},
+        ]})
+        issues = self.script.parse_review(raw)["issues"]
+        self.assertEqual((issues[0]["line"], issues[0]["side"]), (42, "LEFT"))
+        self.assertEqual((issues[1]["line"], issues[1]["side"]), (7, "RIGHT"))
+        for issue in issues[2:]:
+            self.assertIsNone(issue["line"])
+            self.assertIsNone(issue["side"])
+
+    def test_build_prompt_includes_prior_threads_section_only_when_given(self):
+        base = dict(title="T", body="B", files=[{"filename": "a.py", "status": "modified"}], diff="x")
+        p = self.script.build_prompt(**base, prior_threads="github-actions[bot]: old\nalice: fixed")
+        self.assertIn("EXISTING REVIEW THREADS", p)
+        self.assertIn("alice: fixed", p)
+        bare = self.script.build_prompt(**base)
+        self.assertNotIn("EXISTING REVIEW THREADS", bare)
+        self.assertIn('"line"', bare)
+
 
 class DiffAnnotationTest(unittest.TestCase):
     def setUp(self):
