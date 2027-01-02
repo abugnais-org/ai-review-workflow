@@ -412,5 +412,59 @@ class DiffAnnotationTest(unittest.TestCase):
         self.assertNotIn("empty.py", positions)
 
 
+class ThreadHelpersTest(unittest.TestCase):
+    def setUp(self):
+        self.script = _load_script()
+        self.IM = self.script.INLINE_MARKER
+
+    def test_is_bot_user(self):
+        self.assertTrue(self.script._is_bot_user({"login": "github-actions[bot]"}))
+        self.assertTrue(self.script._is_bot_user({"login": "dependabot[bot]"}))
+        self.assertTrue(self.script._is_bot_user({"login": "x", "type": "Bot"}))
+        self.assertFalse(self.script._is_bot_user({"login": "alice", "type": "User"}))
+        self.assertFalse(self.script._is_bot_user(None))
+
+    def test_group_review_threads_and_bot_inline_threads(self):
+        comments = [
+            {"id": 1, "body": "Use helper.\n\n" + self.IM, "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 3, "side": "RIGHT", "created_at": "2027-01-01T00:00:01Z"},
+            {"id": 5, "in_reply_to_id": 1, "body": "fixed", "user": {"login": "alice"},
+             "created_at": "2027-01-01T00:00:02Z"},
+            {"id": 6, "in_reply_to_id": 1, "body": "thanks", "user": {"login": "github-actions[bot]"},
+             "created_at": "2027-01-01T00:00:03Z"},
+            {"id": 2, "body": "human root", "user": {"login": "alice"}},
+            {"id": 3, "body": "old\n\n" + self.IM, "user": {"login": "github-actions[bot]"},
+             "path": "b.py", "line": 4, "side": "LEFT"},
+        ]
+        threads = self.script.bot_inline_threads(comments)
+        self.assertEqual([ [c["id"] for c in t] for t in threads ], [[1, 5, 6], [3]])
+        self.assertTrue(self.script.thread_has_human_reply(threads[0]))
+        self.assertFalse(self.script.thread_has_human_reply(threads[1]))
+
+    def test_thread_positions_and_format_thread_text(self):
+        threads = [
+            [{"id": 1, "body": "b", "user": {"login": "github-actions[bot]"},
+              "path": "a.py", "line": 3, "side": "right"},
+             {"id": 2, "in_reply_to_id": 1, "body": "r", "user": {"login": "alice"}}],
+            [{"id": 3, "body": "x", "user": {"login": "github-actions[bot]"}, "line": None}],
+        ]
+        self.assertEqual(self.script.thread_positions(threads), {("a.py", "RIGHT", 3)})
+        text = self.script.format_thread_text(threads[0])
+        self.assertIn("a.py:3 (RIGHT)", text)
+        self.assertIn("alice: r", text)
+
+    def test_thread_helpers_tolerate_missing_fields(self):
+        comments = [{"id": 1}, {"body": "no id"}, {"id": 2, "in_reply_to_id": 1, "body": None}]
+        threads = self.script.bot_inline_threads(comments)
+        self.assertEqual(threads, [])
+        text = self.script.format_thread_text([{"id": 2, "user": None, "body": None}])
+        self.assertIn("unknown:", text)
+
+    def test_cap_context(self):
+        self.assertEqual(self.script.cap_context("short", 100), "short")
+        self.assertEqual(self.script.cap_context("abcdefghij", 5),
+                         "[earlier context truncated]\nfghij")
+
+
 if __name__ == "__main__":
     unittest.main()

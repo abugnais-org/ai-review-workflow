@@ -18,6 +18,8 @@ OPENCODE_USER_AGENT = "spotify-taste-playlist-ai-review/0.1.0"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 MAX_DIFF_CHARS = 60000
 COMMENT_MARKER = "<!-- ai-review -->"
+INLINE_MARKER = "<!-- ai-review:inline -->"
+MAX_CONTEXT_CHARS = 20000
 
 SYSTEM_PROMPT = (
     "You are a strict but pragmatic senior software engineer reviewing a pull "
@@ -260,6 +262,101 @@ def diff_line_positions(files: list[dict]) -> dict[str, set[tuple[str, int]]]:
                 new_no += 1
         result[name] = positions
     return result
+
+
+def _is_bot_user(user: dict | None) -> bool:
+    if not isinstance(user, dict):
+        return False
+    if user.get("type") == "Bot":
+        return True
+    login = str(user.get("login") or "")
+    return login.endswith("[bot]")
+
+
+def _is_bot_comment(comment: dict) -> bool:
+    if not isinstance(comment, dict):
+        return False
+    return _is_bot_user(comment.get("user"))
+
+
+def group_review_threads(comments: list[dict]) -> dict[int, list[dict]]:
+    threads: dict[int, list[dict]] = {}
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        key = comment.get("in_reply_to_id") or comment.get("id")
+        if not key:
+            continue
+        threads.setdefault(key, []).append(comment)
+    for thread in threads.values():
+        thread.sort(key=lambda c: (c.get("created_at") or "", c.get("id") or 0))
+    return threads
+
+
+def bot_inline_threads(comments: list[dict]) -> list[list[dict]]:
+    threads: list[list[dict]] = []
+    for thread in group_review_threads(comments).values():
+        if not thread:
+            continue
+        root = thread[0]
+        if not _is_bot_comment(root):
+            continue
+        if INLINE_MARKER not in str(root.get("body") or ""):
+            continue
+        threads.append(thread)
+    threads.sort(key=lambda t: t[0].get("id") or 0)
+    return threads
+
+
+def thread_has_human_reply(thread: list[dict]) -> bool:
+    return any(not _is_bot_comment(comment) for comment in thread[1:])
+
+
+def thread_positions(threads: list[list[dict]]) -> set[tuple[str, str, int]]:
+    positions: set[tuple[str, str, int]] = set()
+    for thread in threads:
+        if not thread or not isinstance(thread[0], dict):
+            continue
+        root = thread[0]
+        path = root.get("path")
+        line = root.get("line")
+        if not path or not isinstance(line, int) or isinstance(line, bool):
+            continue
+        side = str(root.get("side") or "RIGHT").strip().upper()
+        if side not in {"LEFT", "RIGHT"}:
+            continue
+        positions.add((str(path), side, line))
+    return positions
+
+
+def format_thread_text(thread: list[dict]) -> str:
+    lines: list[str] = []
+    if thread and isinstance(thread[0], dict):
+        root = thread[0]
+        path = root.get("path")
+        line = root.get("line")
+        if path and isinstance(line, int) and not isinstance(line, bool):
+            side = str(root.get("side") or "RIGHT").strip().upper()
+            if side not in {"LEFT", "RIGHT"}:
+                side = "RIGHT"
+            lines.append(f"{path}:{line} ({side})")
+    for comment in thread:
+        if not isinstance(comment, dict):
+            continue
+        user = comment.get("user")
+        login = ""
+        if isinstance(user, dict):
+            login = str(user.get("login") or "")
+        body = comment.get("body")
+        body_text = "" if body is None else str(body)
+        lines.append(f"{login or 'unknown'}: {body_text}")
+    return "\n".join(lines)
+
+
+def cap_context(text: str, limit: int = MAX_CONTEXT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return "[earlier context truncated]\n" + text[-limit:]
 
 
 def build_prompt(
