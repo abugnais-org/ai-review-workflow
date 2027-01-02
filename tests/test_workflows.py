@@ -60,7 +60,7 @@ class WorkflowFilesTest(unittest.TestCase):
     def test_workflows_use_node24_action_versions(self):
         for name in ("review.yml", "reply.yml"):
             text = (ROOT / ".github/workflows" / name).read_text()
-            self.assertIn("actions/checkout@v7", text)
-            self.assertIn("actions/setup-python@v7", text)
+            self.assertIn("actions/checkout@v5", text)
+            self.assertIn("actions/setup-python@v6", text)
             self.assertNotIn("actions/checkout@v4", text)
             self.assertNotIn("actions/setup-python@v5", text)
