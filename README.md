@@ -28,18 +28,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  guard:
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Reject fork pull requests
-        if: github.event.pull_request.head.repo.full_name != github.repository
-        run: |
-          echo "::error::AI review is limited to branches in this repository."
-          exit 1
-
   ai-review:
-    needs: guard
     if: github.event_name == 'pull_request_target'
     uses: abugnais-org/ai-review-workflow/.github/workflows/review.yml@<SHA>
     with:
@@ -69,7 +58,7 @@ Then:
    gh secret set OPENCODE_API_KEY --org <org> --visibility all
    ```
 2. On public repositories, add a repository Actions policy allowing `pull_request_target` for `.github/workflows/ai-review.yml` (GitHub blocks it by default since December 2026).
-3. Protect the default branch, require pull requests, and require the AI review status check.
+3. Protect the default branch, require pull requests, and require the AI review status check (`ai-review / ai-review`). Do not add a separate caller-level fork guard job: fork PRs (with `reject_forks` default `true`) fail the `ai-review` job directly, whereas a skipped `needs:` job would report the required check as passing.
 4. Pin every `@<SHA>` and `reviewer_ref` to the same reviewed commit SHA of this repository.
 
 ## Inputs

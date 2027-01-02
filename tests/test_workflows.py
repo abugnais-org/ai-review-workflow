@@ -35,3 +35,10 @@ class WorkflowFilesTest(unittest.TestCase):
         text = (ROOT / "README.md").read_text()
         for needle in ("issue_comment", "pull_request_review_comment", "reply.yml", "mention"):
             self.assertIn(needle, text)
+
+    def test_readme_caller_template_has_no_caller_guard_job(self):
+        text = (ROOT / "README.md").read_text()
+        self.assertNotIn("needs: guard", text)
+        self.assertNotIn("\n  guard:\n", text)
+        review = (ROOT / ".github/workflows/review.yml").read_text()
+        self.assertIn("Reject fork pull requests", review)
