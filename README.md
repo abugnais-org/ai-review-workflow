@@ -59,7 +59,7 @@ Then:
    ```bash
    gh secret set OPENCODE_API_KEY --org <org> --visibility all
    ```
-2. On public repositories, add a repository Actions policy allowing `pull_request_target` for `.github/workflows/ai-review.yml` (GitHub blocks it by default since December 2026).
+2. On public repositories, add a repository Actions event policy for `.github/workflows/ai-review.yml` that allows `pull_request_target`, `issue_comment`, and `pull_request_review_comment` (GitHub blocks `pull_request_target` by default since December 2026, and any event the workflow enables but the policy does not allow fails as a `startup_failure` with no jobs — including comment-triggered reply runs).
 3. Protect the default branch, require pull requests, and require the AI review status check (`ai-review / ai-review`). Do not add a separate caller-level fork guard job: fork PRs (with `reject_forks` default `true`) fail the `ai-review` job directly, whereas a skipped `needs:` job would report the required check as passing.
 4. Pin every `@<SHA>` and `reviewer_ref` to the same reviewed commit SHA of this repository.
 
