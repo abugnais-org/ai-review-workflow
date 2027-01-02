@@ -1,0 +1,23 @@
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class WorkflowFilesTest(unittest.TestCase):
+    def test_review_workflow_runs_review_mode(self):
+        text = (ROOT / ".github/workflows/review.yml").read_text()
+        self.assertIn("ai_review.py review", text)
+        self.assertIn("workflow_call", text)
+
+    def test_reply_workflow_definition(self):
+        text = (ROOT / ".github/workflows/reply.yml").read_text()
+        for needle in ("workflow_call", "reviewer_ref", "mention", "@ai-review",
+                       "OPENCODE_API_KEY", "EVENT_NAME", "COMMENT_ID", "MENTION",
+                       "REJECT_FORKS", "ai_review.py reply", "pull-requests: write",
+                       "issues: write"):
+            self.assertIn(needle, text)
+
+    def test_readme_documents_new_triggers(self):
+        text = (ROOT / "README.md").read_text()
+        for needle in ("issue_comment", "pull_request_review_comment", "reply.yml", "mention"):
+            self.assertIn(needle, text)

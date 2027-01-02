@@ -1,0 +1,62 @@
+name: AI Review Reply
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: OpenCode model to use for replies.
+        type: string
+        required: false
+        default: deepseek-v4.1-flash
+      reject_forks:
+        description: Skip replies for pull requests from forks of the caller repository.
+        type: boolean
+        required: false
+        default: true
+      reviewer_ref:
+        description: Commit SHA of abugnais-org/ai-review-workflow to check out the reviewer script from.
+        type: string
+        required: true
+      mention:
+        description: Token that must appear in a top-level PR comment to trigger a reply.
+        type: string
+        required: false
+        default: "@ai-review"
+    secrets:
+      OPENCODE_API_KEY:
+        description: OpenCode API key used to call DeepSeek.
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  ai-reply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: abugnais-org/ai-review-workflow
+          ref: ${{ inputs.reviewer_ref }}
+          path: .ai-reviewer
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - name: Reply to comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_MODEL: ${{ inputs.model }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          MENTION: ${{ inputs.mention }}
+          REJECT_FORKS: ${{ inputs.reject_forks }}
+        run: python3 .ai-reviewer/scripts/ai_review.py reply

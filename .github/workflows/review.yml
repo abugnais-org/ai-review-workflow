@@ -62,4 +62,4 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           OPENCODE_MODEL: ${{ inputs.model }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 .ai-reviewer/scripts/ai_review.py
+        run: python3 .ai-reviewer/scripts/ai_review.py review
