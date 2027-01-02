@@ -29,7 +29,7 @@ class WorkflowFilesTest(unittest.TestCase):
             "github.event.issue.number }}",
             text,
         )
-        self.assertIn("cancel-in-progress: true", text)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}", text)
 
     def test_readme_documents_new_triggers(self):
         text = (ROOT / "README.md").read_text()

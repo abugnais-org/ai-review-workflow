@@ -25,7 +25,7 @@ permissions:
 
 concurrency:
   group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 jobs:
   ai-review:
@@ -49,7 +49,7 @@ jobs:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
 ```
 
-Keep the workflow-level `concurrency` group in the caller template: per-PR serialization lives there. The reusable workflows' jobs intentionally declare no `concurrency` block, because a job-level group matching the caller's top-level group is detected as a deadlock and cancels the run; do not reintroduce one when rolling out callers.
+Keep the workflow-level `concurrency` group in the caller template: per-PR serialization lives there, and only `pull_request_target` (review) events use `cancel-in-progress`, so a review run cancels an older review run on a new push. Reply events (`issue_comment`, `pull_request_review_comment`) use the same group but do not cancel in-progress runs — they queue behind a running review instead, so a comment can never cancel a required `ai-review / ai-review` check. The reusable workflows' jobs intentionally declare no `concurrency` block, because a job-level group matching the caller's top-level group is detected as a deadlock and cancels the run; do not reintroduce one when rolling out callers.
 
 Then:
 
