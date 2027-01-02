@@ -19,6 +19,7 @@ DEFAULT_MODEL = "deepseek-v4.1-flash"
 MAX_DIFF_CHARS = 60000
 COMMENT_MARKER = "<!-- ai-review -->"
 INLINE_MARKER = "<!-- ai-review:inline -->"
+DEFAULT_MENTION = "@ai-review"
 MAX_CONTEXT_CHARS = 20000
 MAX_CATCHUP_REPLIES = 10
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -61,6 +62,12 @@ line (the number shown next to the diff line; "RIGHT" for the new file,
 Set approved to false if any issue requires changes before merging."""
 
 
+class GitHubHttpError(RuntimeError):
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
 def _http_json(
     url: str,
     *,
@@ -88,7 +95,9 @@ def _http_json(
             detail = exc.read().decode("utf-8", errors="replace")[:500]
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
+        raise GitHubHttpError(
+            f"HTTP {exc.code} from {url}: {detail}", exc.code
+        ) from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(f"Network error contacting {url}: {exc}") from exc
     if raw == b"":
@@ -118,6 +127,20 @@ def _github(
         payload=payload,
         opener=opener,
     )
+
+
+def _github_allow_404(
+    url: str,
+    token: str,
+    *,
+    opener=urlopen,
+):
+    try:
+        return _github(url, token, opener=opener)
+    except GitHubHttpError as exc:
+        if exc.status == 404:
+            return None
+        raise
 
 
 def _github_paginated(
@@ -856,5 +879,258 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
     return 1
 
 
+def reply_main(env: dict[str, str] | None = None, opener=urlopen) -> int:
+    env = os.environ if env is None else env
+    token = (env.get("GITHUB_TOKEN") or "").strip()
+    repo = (env.get("GITHUB_REPOSITORY") or "").strip()
+    number = (env.get("PR_NUMBER") or "").strip()
+    api_key = (env.get("OPENCODE_API_KEY") or "").strip()
+    event_name = (env.get("EVENT_NAME") or "").strip()
+    comment_id = (env.get("COMMENT_ID") or "").strip()
+    model = (env.get("OPENCODE_MODEL") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    mention = (env.get("MENTION") or DEFAULT_MENTION).strip() or DEFAULT_MENTION
+    reject_forks = (env.get("REJECT_FORKS") or "").strip().lower() not in {
+        "false",
+        "0",
+        "no",
+    }
+    missing = [
+        name
+        for name, value in (
+            ("GITHUB_TOKEN", token),
+            ("GITHUB_REPOSITORY", repo),
+            ("PR_NUMBER", number),
+            ("OPENCODE_API_KEY", api_key),
+            ("EVENT_NAME", event_name),
+            ("COMMENT_ID", comment_id),
+        )
+        if not value
+    ]
+    if missing:
+        print(
+            "Error: missing required environment variable(s): "
+            + ", ".join(missing),
+            file=sys.stderr,
+        )
+        return 1
+    if not number.isdigit():
+        print(f"Error: invalid PR_NUMBER: {number!r}", file=sys.stderr)
+        return 1
+    if not comment_id.isdigit():
+        print(f"Error: invalid COMMENT_ID: {comment_id!r}", file=sys.stderr)
+        return 1
+
+    base_url = f"https://api.github.com/repos/{repo}"
+    try:
+        pr = _github_allow_404(
+            f"{base_url}/pulls/{number}", token, opener=opener
+        )
+        if pr is None:
+            print("Skipping: pull request not found.", file=sys.stderr)
+            return 0
+        if not isinstance(pr, dict):
+            raise RuntimeError(
+                "GitHub returned an unexpected pull request payload."
+            )
+        if pr.get("state") != "open":
+            print("Skipping: pull request is not open.", file=sys.stderr)
+            return 0
+        if reject_forks:
+            head_repo = (
+                ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+            )
+            if head_repo != repo:
+                print("Skipping: pull request is from a fork.", file=sys.stderr)
+                return 0
+        if event_name not in {
+            "issue_comment",
+            "pull_request_review_comment",
+        }:
+            print(
+                f"Error: unsupported EVENT_NAME: {event_name!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if event_name == "pull_request_review_comment":
+            comment_url = f"{base_url}/pulls/comments/{comment_id}"
+        else:
+            comment_url = f"{base_url}/issues/comments/{comment_id}"
+        comment = _github_allow_404(comment_url, token, opener=opener)
+        if comment is None:
+            print("Skipping: comment not found.", file=sys.stderr)
+            return 0
+        if not isinstance(comment, dict):
+            raise RuntimeError(
+                "GitHub returned an unexpected comment payload."
+            )
+        if _is_bot_comment(comment) or not is_trusted_author(comment, pr):
+            print(
+                "Skipping: comment author is not a trusted human.",
+                file=sys.stderr,
+            )
+            return 0
+
+        title = str(pr.get("title") or "")
+        body = str(pr.get("body") or "")
+        comment_body = str(comment.get("body") or "")
+
+        if event_name == "pull_request_review_comment":
+            root_id = comment.get("in_reply_to_id")
+            if not root_id:
+                print("Skipping: comment is not a reply.", file=sys.stderr)
+                return 0
+            root = _github_allow_404(
+                f"{base_url}/pulls/comments/{root_id}", token, opener=opener
+            )
+            if root is None:
+                print("Skipping: root comment not found.", file=sys.stderr)
+                return 0
+            if not isinstance(root, dict):
+                raise RuntimeError(
+                    "GitHub returned an unexpected comment payload."
+                )
+            if not _is_bot_comment(root) or INLINE_MARKER not in str(
+                root.get("body") or ""
+            ):
+                print(
+                    "Skipping: comment is not on an AI review thread.",
+                    file=sys.stderr,
+                )
+                return 0
+            all_comments = _github_paginated(
+                f"{base_url}/pulls/{number}/comments?per_page=100",
+                token,
+                opener=opener,
+            )
+            thread = group_review_threads(all_comments).get(
+                int(root_id), [root]
+            )
+            if thread[-1].get("id") != comment.get("id"):
+                print(
+                    "Skipping: comment is not the latest in its thread.",
+                    file=sys.stderr,
+                )
+                return 0
+            prompt = build_reply_prompt(
+                title=title,
+                body=body,
+                context=format_thread_text(thread),
+                comment=comment_body,
+            )
+            reply = _call_model(
+                prompt,
+                api_key=api_key,
+                model=model,
+                system_prompt=REPLY_SYSTEM_PROMPT,
+                json_mode=False,
+                opener=opener,
+            )
+            _github(
+                f"{base_url}/pulls/{number}/comments/{root_id}/replies",
+                token,
+                method="POST",
+                payload={"body": reply},
+                opener=opener,
+            )
+            return 0
+
+        if mention not in comment_body:
+            print(
+                "Skipping: comment does not mention the bot.",
+                file=sys.stderr,
+            )
+            return 0
+        issue_comments = _github_paginated(
+            f"{base_url}/issues/{number}/comments?per_page=100",
+            token,
+            opener=opener,
+        )
+        marker = reply_marker(comment_id)
+        for existing in issue_comments:
+            if not isinstance(existing, dict):
+                continue
+            if marker in str(existing.get("body") or ""):
+                print(
+                    "Skipping: comment already replied to.",
+                    file=sys.stderr,
+                )
+                return 0
+        review_comments = _github_paginated(
+            f"{base_url}/pulls/{number}/comments?per_page=100",
+            token,
+            opener=opener,
+        )
+        entries: list[tuple[str, int, str]] = []
+        order = 0
+        for issue_comment in issue_comments:
+            if not isinstance(issue_comment, dict):
+                continue
+            user = issue_comment.get("user")
+            login = (
+                str(user.get("login") or "")
+                if isinstance(user, dict)
+                else ""
+            )
+            entries.append(
+                (
+                    str(issue_comment.get("created_at") or ""),
+                    order,
+                    f"{login}: {str(issue_comment.get('body') or '')}",
+                )
+            )
+            order += 1
+        for thread in bot_inline_threads(review_comments):
+            root = thread[0]
+            entries.append(
+                (
+                    str(root.get("created_at") or ""),
+                    order,
+                    format_thread_text(thread),
+                )
+            )
+            order += 1
+        entries.sort(key=lambda entry: (entry[0], entry[1]))
+        context = cap_context(
+            "\n\n".join(text for _, _, text in entries)
+        )
+        prompt = build_reply_prompt(
+            title=title,
+            body=body,
+            context=context,
+            comment=comment_body,
+        )
+        reply = _call_model(
+            prompt,
+            api_key=api_key,
+            model=model,
+            system_prompt=REPLY_SYSTEM_PROMPT,
+            json_mode=False,
+            opener=opener,
+        )
+        _github(
+            f"{base_url}/issues/{number}/comments",
+            token,
+            method="POST",
+            payload={"body": f"{reply_marker(comment_id)}\n{reply}"},
+            opener=opener,
+        )
+        return 0
+    except (RuntimeError, ValueError) as exc:
+        print(f"Error: AI reply failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def run(mode: str, env: dict[str, str] | None = None, opener=urlopen) -> int:
+    if mode == "reply":
+        return reply_main(env=env, opener=opener)
+    if mode == "review":
+        return main(env=env, opener=opener)
+    print(
+        f"Error: unknown mode: {mode!r} (expected 'review' or 'reply')",
+        file=sys.stderr,
+    )
+    return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run(sys.argv[1] if len(sys.argv) > 1 else "review"))

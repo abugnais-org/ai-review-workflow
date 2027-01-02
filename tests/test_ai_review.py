@@ -30,8 +30,61 @@ class _FakeResponse:
 
 
 class AiReviewScriptTest(unittest.TestCase):
+    PR = {
+        "title": "T",
+        "body": "B",
+        "state": "open",
+        "user": {"login": "owner"},
+        "head": {"repo": {"full_name": "owner/repo"}},
+    }
+
     def setUp(self):
         self.script = _load_script()
+
+    def _reply_env(self, **overrides):
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+            "EVENT_NAME": "issue_comment",
+            "COMMENT_ID": "555",
+        }
+        env.update(overrides)
+        return env
+
+    def _reply_opener(self, routes, model=None, requests=None):
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            if requests is not None:
+                requests.append((method, url, data))
+            if url == self.script.OPENCODE_CHAT_URL:
+                if model is None:
+                    raise AssertionError(f"unexpected model call: {data}")
+                if callable(model):
+                    content = model(req, data)
+                    return _FakeResponse(
+                        {"choices": [{"message": {"content": content}}]}
+                    )
+                if isinstance(model, BaseException):
+                    raise model
+                return _FakeResponse(
+                    {"choices": [{"message": {"content": model}}]}
+                )
+            path = url.split("?", 1)[0]
+            for (route_method, suffix), response in routes.items():
+                if route_method != method or not path.endswith(suffix):
+                    continue
+                if callable(response):
+                    return _FakeResponse(response(req, data))
+                if isinstance(response, BaseException):
+                    raise response
+                return _FakeResponse(response)
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        return fake_opener
 
     def test_parse_review_accepts_valid_json_and_code_fences(self):
         raw = (
@@ -1104,6 +1157,571 @@ class AiReviewScriptTest(unittest.TestCase):
             "https://api.github.com/repos/owner/repo/pulls/7/comments/101/replies",
         )
         self.assertEqual(json.loads(reply_posts[0][2]), {"body": "ok"})
+
+    def test_reply_main_issue_comment_mention_posts_marker_reply(self):
+        requests = []
+        comment = {
+            "id": 555,
+            "body": "@ai-review explain",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+        }
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): self.PR,
+                ("GET", "/issues/comments/555"): comment,
+                ("GET", "/issues/7/comments"): [],
+                ("GET", "/pulls/7/comments"): [],
+                ("POST", "/issues/7/comments"): {"id": 1},
+            },
+            model="Because X.",
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(env=self._reply_env(), opener=opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        posts = [
+            json.loads(data)
+            for method, url, data in requests
+            if method == "POST" and url.endswith("/issues/7/comments")
+        ]
+        self.assertEqual(
+            posts, [{"body": "<!-- ai-review:reply:555 -->\nBecause X."}]
+        )
+
+    def test_reply_main_issue_comment_skips_without_mention(self):
+        requests = []
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): self.PR,
+                ("GET", "/issues/comments/555"): {
+                    "id": 555,
+                    "body": "just chatting",
+                    "user": {"login": "alice", "type": "User"},
+                    "author_association": "OWNER",
+                },
+            },
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(env=self._reply_env(), opener=opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertFalse(
+            any(url == self.script.OPENCODE_CHAT_URL for _, url, _ in requests)
+        )
+        self.assertFalse(any(method == "POST" for method, _, _ in requests))
+
+    def test_reply_main_skips_bot_and_untrusted_authors(self):
+        cases = [
+            (
+                "bot",
+                {
+                    "id": 555,
+                    "body": "@ai-review explain",
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "author_association": "OWNER",
+                },
+            ),
+            (
+                "untrusted",
+                {
+                    "id": 555,
+                    "body": "@ai-review explain",
+                    "user": {"login": "stranger"},
+                    "author_association": "NONE",
+                },
+            ),
+        ]
+        for name, comment in cases:
+            with self.subTest(name=name):
+                requests = []
+                opener = self._reply_opener(
+                    {
+                        ("GET", "/pulls/7"): self.PR,
+                        ("GET", "/issues/comments/555"): comment,
+                    },
+                    requests=requests,
+                )
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    code = self.script.reply_main(
+                        env=self._reply_env(), opener=opener
+                    )
+                self.assertEqual(code, 0, stderr.getvalue())
+                self.assertFalse(
+                    any(
+                        url == self.script.OPENCODE_CHAT_URL
+                        for _, url, _ in requests
+                    )
+                )
+                self.assertFalse(any(m == "POST" for m, _, _ in requests))
+
+    def test_reply_main_issue_comment_skips_already_replied(self):
+        requests = []
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): self.PR,
+                ("GET", "/issues/comments/555"): {
+                    "id": 555,
+                    "body": "@ai-review explain",
+                    "user": {"login": "alice", "type": "User"},
+                    "author_association": "OWNER",
+                },
+                ("GET", "/issues/7/comments"): [
+                    {
+                        "id": 9,
+                        "body": "<!-- ai-review:reply:555 -->\nold",
+                        "user": {"login": "github-actions[bot]"},
+                    }
+                ],
+            },
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(env=self._reply_env(), opener=opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertFalse(
+            any(url == self.script.OPENCODE_CHAT_URL for _, url, _ in requests)
+        )
+        self.assertFalse(any(m == "POST" for m, _, _ in requests))
+
+    def test_reply_main_issue_comment_prompt_has_conversation_and_inline_threads(
+        self,
+    ):
+        requests = []
+        model_payloads = []
+
+        def model_fn(req, data):
+            model_payloads.append(json.loads(data))
+            return "Reply."
+
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): self.PR,
+                ("GET", "/issues/comments/555"): {
+                    "id": 555,
+                    "body": "@ai-review what changed?",
+                    "user": {"login": "alice", "type": "User"},
+                    "author_association": "OWNER",
+                },
+                ("GET", "/issues/7/comments"): [
+                    {
+                        "id": 1,
+                        "body": "earlier note",
+                        "user": {"login": "bob"},
+                        "created_at": "t1",
+                    }
+                ],
+                ("GET", "/pulls/7/comments"): [
+                    {
+                        "id": 10,
+                        "body": "Use helper.\n\n<!-- ai-review:inline -->",
+                        "user": {
+                            "login": "github-actions[bot]",
+                            "type": "Bot",
+                        },
+                        "path": "a.py",
+                        "line": 3,
+                        "side": "RIGHT",
+                        "created_at": "t2",
+                    },
+                    {
+                        "id": 11,
+                        "in_reply_to_id": 10,
+                        "body": "I updated it",
+                        "user": {"login": "bob", "type": "User"},
+                        "created_at": "t3",
+                    },
+                ],
+                ("POST", "/issues/7/comments"): {"id": 2},
+            },
+            model=model_fn,
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(env=self._reply_env(), opener=opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(len(model_payloads), 1)
+        user_content = model_payloads[0]["messages"][1]["content"]
+        self.assertIn("earlier note", user_content)
+        self.assertIn("Use helper.", user_content)
+        self.assertIn("bob: I updated it", user_content)
+        self.assertLess(
+            user_content.index("earlier note"),
+            user_content.index("Use helper."),
+        )
+
+    def test_reply_main_review_comment_replies_in_thread_at_root(self):
+        requests = []
+        model_payloads = []
+
+        def model_fn(req, data):
+            model_payloads.append(json.loads(data))
+            return "Done."
+
+        comment = {
+            "id": 601,
+            "in_reply_to_id": 600,
+            "body": "why?",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+            "created_at": "t2",
+        }
+        root = {
+            "id": 600,
+            "body": "Use helper.\n\n<!-- ai-review:inline -->",
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "path": "a.py",
+            "line": 3,
+            "side": "RIGHT",
+            "created_at": "t1",
+        }
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): self.PR,
+                ("GET", "/pulls/comments/601"): comment,
+                ("GET", "/pulls/comments/600"): root,
+                ("GET", "/pulls/7/comments"): [root, comment],
+                ("POST", "/pulls/7/comments/600/replies"): {"id": 602},
+            },
+            model=model_fn,
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(
+                env=self._reply_env(
+                    EVENT_NAME="pull_request_review_comment",
+                    COMMENT_ID="601",
+                ),
+                opener=opener,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        posts = [
+            (url, json.loads(data))
+            for method, url, data in requests
+            if method == "POST" and url != self.script.OPENCODE_CHAT_URL
+        ]
+        self.assertEqual(
+            posts,
+            [
+                (
+                    "https://api.github.com/repos/owner/repo/pulls/7/"
+                    "comments/600/replies",
+                    {"body": "Done."},
+                )
+            ],
+        )
+        self.assertEqual(len(model_payloads), 1)
+        user_content = model_payloads[0]["messages"][1]["content"]
+        self.assertIn("Use helper.", user_content)
+        self.assertIn("why?", user_content)
+
+    def test_reply_main_review_comment_skips_non_reply_or_not_last_or_human_root(
+        self,
+    ):
+        bot_root = {
+            "id": 600,
+            "body": "Use helper.\n\n<!-- ai-review:inline -->",
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "path": "a.py",
+            "line": 3,
+            "side": "RIGHT",
+            "created_at": "t1",
+        }
+        later = {
+            "id": 602,
+            "in_reply_to_id": 600,
+            "body": "follow-up",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+            "created_at": "t3",
+        }
+        comment = {
+            "id": 601,
+            "in_reply_to_id": 600,
+            "body": "why?",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+            "created_at": "t2",
+        }
+
+        def run_case(name, case_comment, root, thread_comments):
+            with self.subTest(name=name):
+                requests = []
+                routes = {
+                    ("GET", "/pulls/7"): self.PR,
+                    ("GET", "/pulls/comments/601"): case_comment,
+                }
+                if root is not None:
+                    routes[("GET", "/pulls/comments/600")] = root
+                if thread_comments is not None:
+                    routes[("GET", "/pulls/7/comments")] = thread_comments
+                opener = self._reply_opener(routes, requests=requests)
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    code = self.script.reply_main(
+                        env=self._reply_env(
+                            EVENT_NAME="pull_request_review_comment",
+                            COMMENT_ID="601",
+                        ),
+                        opener=opener,
+                    )
+                self.assertEqual(code, 0, stderr.getvalue())
+                self.assertFalse(
+                    any(
+                        url == self.script.OPENCODE_CHAT_URL
+                        for _, url, _ in requests
+                    )
+                )
+                self.assertFalse(any(m == "POST" for m, _, _ in requests))
+
+        non_reply = {
+            k: v for k, v in comment.items() if k != "in_reply_to_id"
+        }
+        run_case("non-reply", non_reply, None, None)
+        run_case("not-last", comment, bot_root, [bot_root, comment, later])
+        human_root = {
+            **bot_root,
+            "user": {"login": "owner", "type": "User"},
+        }
+        run_case("human-root", comment, human_root, None)
+
+    def test_reply_main_skips_closed_pr_and_fork(self):
+        closed_pr = {**self.PR, "state": "closed"}
+        fork_pr = {
+            **self.PR,
+            "head": {"repo": {"full_name": "other/repo"}},
+        }
+        for name, pr in (("closed", closed_pr), ("fork", fork_pr)):
+            with self.subTest(name=name):
+                requests = []
+                opener = self._reply_opener(
+                    {("GET", "/pulls/7"): pr}, requests=requests
+                )
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    code = self.script.reply_main(
+                        env=self._reply_env(), opener=opener
+                    )
+                self.assertEqual(code, 0, stderr.getvalue())
+                self.assertFalse(
+                    any(
+                        "/issues/comments/555" in url
+                        for _, url, _ in requests
+                    )
+                )
+                self.assertFalse(
+                    any(
+                        url == self.script.OPENCODE_CHAT_URL
+                        for _, url, _ in requests
+                    )
+                )
+                self.assertFalse(any(m == "POST" for m, _, _ in requests))
+
+        requests = []
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): fork_pr,
+                ("GET", "/issues/comments/555"): {
+                    "id": 555,
+                    "body": "@ai-review explain",
+                    "user": {"login": "alice", "type": "User"},
+                    "author_association": "OWNER",
+                },
+                ("GET", "/issues/7/comments"): [],
+                ("GET", "/pulls/7/comments"): [],
+                ("POST", "/issues/7/comments"): {"id": 1},
+            },
+            model="Because X.",
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(
+                env=self._reply_env(REJECT_FORKS="false"), opener=opener
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        posts = [
+            json.loads(data)
+            for method, url, data in requests
+            if method == "POST" and url.endswith("/issues/7/comments")
+        ]
+        self.assertEqual(
+            posts, [{"body": "<!-- ai-review:reply:555 -->\nBecause X."}]
+        )
+
+    def test_reply_main_not_found_pr_skips_and_deleted_root_comment_skips(
+        self,
+    ):
+        not_found_pr = self.script.HTTPError(
+            "https://api.github.com/repos/owner/repo/pulls/7",
+            404,
+            "Not Found",
+            None,
+            io.BytesIO(b"{}"),
+        )
+        requests = []
+        opener = self._reply_opener(
+            {("GET", "/pulls/7"): not_found_pr}, requests=requests
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(env=self._reply_env(), opener=opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(
+            [r for r in requests if r[0] == "POST"], []
+        )
+
+        comment = {
+            "id": 601,
+            "in_reply_to_id": 600,
+            "body": "why?",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+        }
+        missing_root = self.script.HTTPError(
+            "https://api.github.com/repos/owner/repo/pulls/comments/600",
+            404,
+            "Not Found",
+            None,
+            io.BytesIO(b"{}"),
+        )
+        requests = []
+        opener = self._reply_opener(
+            {
+                ("GET", "/pulls/7"): self.PR,
+                ("GET", "/pulls/comments/601"): comment,
+                ("GET", "/pulls/comments/600"): missing_root,
+            },
+            requests=requests,
+        )
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(
+                env=self._reply_env(
+                    EVENT_NAME="pull_request_review_comment",
+                    COMMENT_ID="601",
+                ),
+                opener=opener,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertFalse(
+            any(url == self.script.OPENCODE_CHAT_URL for _, url, _ in requests)
+        )
+        self.assertFalse(any(m == "POST" for m, _, _ in requests))
+
+    def test_http_json_raises_github_http_error_with_status(self):
+        self.assertTrue(
+            issubclass(self.script.GitHubHttpError, RuntimeError)
+        )
+        not_found = self.script.HTTPError(
+            "https://api.github.com/x",
+            404,
+            "Not Found",
+            None,
+            io.BytesIO(b"{}"),
+        )
+        with self.assertRaises(self.script.GitHubHttpError) as ctx:
+            self.script._http_json(
+                "https://api.github.com/x",
+                opener=self._reply_opener({("GET", "/x"): not_found}),
+            )
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertIn("HTTP 404 from https://api.github.com/x:", str(ctx.exception))
+
+    def test_reply_main_model_failure_exits_without_comment(self):
+        cases = [
+            ("network", self.script.URLError("boom")),
+            ("empty", "   "),
+        ]
+        for name, model in cases:
+            with self.subTest(name=name):
+                requests = []
+                opener = self._reply_opener(
+                    {
+                        ("GET", "/pulls/7"): self.PR,
+                        ("GET", "/issues/comments/555"): {
+                            "id": 555,
+                            "body": "@ai-review explain",
+                            "user": {"login": "alice", "type": "User"},
+                            "author_association": "OWNER",
+                        },
+                        ("GET", "/issues/7/comments"): [],
+                        ("GET", "/pulls/7/comments"): [],
+                        ("POST", "/issues/7/comments"): {"id": 1},
+                    },
+                    model=model,
+                    requests=requests,
+                )
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    code = self.script.reply_main(
+                        env=self._reply_env(), opener=opener
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("Error: AI reply failed", stderr.getvalue())
+                self.assertFalse(
+                    any(
+                        m == "POST" and "api.github.com" in url
+                        for m, url, _ in requests
+                    )
+                )
+
+    def test_reply_main_validates_env_and_event_name(self):
+        for key in (
+            "GITHUB_TOKEN",
+            "GITHUB_REPOSITORY",
+            "PR_NUMBER",
+            "OPENCODE_API_KEY",
+            "EVENT_NAME",
+            "COMMENT_ID",
+        ):
+            with self.subTest(missing=key):
+                env = self._reply_env()
+                env.pop(key)
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    code = self.script.reply_main(
+                        env=env,
+                        opener=lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError()
+                        ),
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn(key, stderr.getvalue())
+        for key, value in (("PR_NUMBER", "abc"), ("COMMENT_ID", "x1")):
+            with self.subTest(invalid=key):
+                env = self._reply_env(**{key: value})
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    code = self.script.reply_main(
+                        env=env,
+                        opener=lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError()
+                        ),
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn(key, stderr.getvalue())
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.reply_main(
+                env=self._reply_env(EVENT_NAME="push"),
+                opener=self._reply_opener({("GET", "/pulls/7"): self.PR}),
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("EVENT_NAME", stderr.getvalue())
+
+    def test_run_dispatches_modes(self):
+        sentinel = object()
+        with (
+            patch.object(self.script, "reply_main", return_value=7) as reply,
+            patch.object(self.script, "main", return_value=3) as review,
+        ):
+            self.assertEqual(
+                self.script.run("reply", env={"A": "B"}, opener=sentinel),
+                7,
+            )
+            reply.assert_called_once_with(env={"A": "B"}, opener=sentinel)
+            self.assertEqual(
+                self.script.run("review", env={"A": "B"}, opener=sentinel),
+                3,
+            )
+            review.assert_called_once_with(env={"A": "B"}, opener=sentinel)
+            with patch("sys.stderr", new=io.StringIO()) as stderr:
+                self.assertEqual(self.script.run("bogus", env={}), 1)
+            self.assertIn("bogus", stderr.getvalue())
+            reply.assert_called_once()
+            review.assert_called_once()
 
 
 class DiffAnnotationTest(unittest.TestCase):
