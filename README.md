@@ -60,6 +60,8 @@ jobs:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
 ```
 
+Keep the workflow-level `concurrency` group in the caller template: per-PR serialization lives there. The reusable workflows' jobs intentionally declare no `concurrency` block, because a job-level group matching the caller's top-level group is detected as a deadlock and cancels the run; do not reintroduce one when rolling out callers.
+
 Then:
 
 1. Add an `OPENCODE_API_KEY` secret in the caller repo, or once at the organization level with access to your repositories (recommended when reusing across repos):
@@ -90,10 +92,10 @@ Both reusable workflows (`review.yml`, `reply.yml`) accept:
 - Fetches PR metadata and changed files via the GitHub API (paginated), and fails closed if the diff exceeds 60,000 characters.
 - Treats unrecognized issue severities as high/blocking.
 - Skips Dependabot PRs with a passing check because GitHub does not provide repository secrets to Dependabot-triggered workflows.
-- Posts inline review comments as a single `COMMENT` review for issues that can be anchored to a diff line (each body marked with `<!-- ai-review:inline -->`). Before posting, stale bot inline comments without a human reply are removed; threads with human replies are kept.
+- Posts inline review comments as a single `COMMENT` review for issues that can be anchored to a diff line (each body marked with `<!-- ai-review:inline -->`). On every review run, stale bot inline comments without a human reply are removed (even when the review has no new inline issues); threads with human replies are kept.
 - Includes existing bot-started inline threads in the review prompt and does not re-raise issues already discussed there.
 - Posts/updates the summary PR comment marked with `<!-- ai-review -->` for the approval status and any issues that are not inline, and fails the check on requested changes or reviewer/API errors.
-- Catches up on unanswered human replies in bot-started inline threads (best effort, capped); these replies do not change the review check result.
+- Catches up on unanswered human replies in bot-started inline threads (best effort, capped by count and a wall-clock budget); these replies do not change the review check result.
 
 ### Reply runs (`reply.yml`, comment events)
 

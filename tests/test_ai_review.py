@@ -486,7 +486,9 @@ class AiReviewScriptTest(unittest.TestCase):
             {"out of range", "no line", "unknown file"},
         )
 
-    def test_post_inline_review_deletes_stale_and_posts_review(self):
+    def test_delete_stale_inline_threads_deletes_unanswered_and_keeps_replied(
+        self,
+    ):
         requests = []
 
         def fake_opener(req, timeout=0):
@@ -494,8 +496,6 @@ class AiReviewScriptTest(unittest.TestCase):
             requests.append((req.get_method(), req.full_url, data))
             if req.get_method() == "DELETE":
                 return _FakeResponse({})
-            if req.full_url.endswith("/pulls/7/reviews"):
-                return _FakeResponse({"id": 1})
             raise AssertionError(req.full_url)
 
         existing = [
@@ -508,6 +508,28 @@ class AiReviewScriptTest(unittest.TestCase):
             {"id": 21, "in_reply_to_id": 20, "body": "I'll fix",
              "user": {"login": "alice", "type": "User"}},
         ]
+        self.script.delete_stale_inline_threads(
+            base_url="https://api.github.com/repos/o/r",
+            number="7",
+            token="t",
+            existing_comments=existing,
+            opener=fake_opener,
+        )
+        self.assertEqual(
+            requests,
+            [("DELETE", "https://api.github.com/repos/o/r/pulls/comments/10", "")],
+        )
+
+    def test_post_inline_review_posts_review_only(self):
+        requests = []
+
+        def fake_opener(req, timeout=0):
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((req.get_method(), req.full_url, data))
+            if req.full_url.endswith("/pulls/7/reviews"):
+                return _FakeResponse({"id": 1})
+            raise AssertionError(req.full_url)
+
         issues = [
             {"file": "a.py", "severity": "medium", "comment": "new",
              "line": 3, "side": "RIGHT"}
@@ -517,18 +539,104 @@ class AiReviewScriptTest(unittest.TestCase):
             number="7",
             token="t",
             issues=issues,
-            existing_comments=existing,
             opener=fake_opener,
         )
         self.assertEqual(
             [r for r in requests if r[0] == "DELETE"],
-            [("DELETE", "https://api.github.com/repos/o/r/pulls/comments/10", "")],
+            [],
         )
         payload = json.loads([r[2] for r in requests if r[0] == "POST"][0])
         self.assertEqual(payload["event"], "COMMENT")
         c = payload["comments"][0]
         self.assertEqual((c["path"], c["line"], c["side"]), ("a.py", 3, "RIGHT"))
         self.assertIn("<!-- ai-review:inline -->", c["body"])
+
+    def test_main_deletes_stale_inline_thread_when_no_new_inline_issues(
+        self,
+    ):
+        requests = []
+        review_json = json.dumps(
+            {"approved": True, "summary": "Fixed now.", "issues": []}
+        )
+        existing_comments = [
+            {
+                "id": 10,
+                "body": "old\n\n<!-- ai-review:inline -->",
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "path": "a.py",
+                "line": 1,
+                "side": "RIGHT",
+                "created_at": "2027-01-01T00:00:01Z",
+            }
+        ]
+
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": ""})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse(
+                    [
+                        {
+                            "filename": "a.py",
+                            "status": "modified",
+                            "patch": "@@ -1,1 +1,2 @@\n ctx\n+new",
+                        }
+                    ]
+                )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse(existing_comments)
+            if path.endswith("/pulls/comments/10") and method == "DELETE":
+                return _FakeResponse({})
+            if path.endswith("/pulls/7/reviews") and method == "POST":
+                raise AssertionError("no new review should be posted")
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            if url == self.script.OPENCODE_CHAT_URL:
+                return _FakeResponse(
+                    {"choices": [{"message": {"content": review_json}}]}
+                )
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with (
+            patch("sys.stdout", new=io.StringIO()),
+            patch("sys.stderr", new=io.StringIO()) as stderr,
+        ):
+            code = self.script.main(env=env, opener=fake_opener)
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(
+            [
+                (method, url)
+                for method, url, _ in requests
+                if method == "DELETE"
+            ],
+            [
+                (
+                    "DELETE",
+                    "https://api.github.com/repos/owner/repo/pulls/comments/10",
+                )
+            ],
+        )
+        summary_posts = [
+            data
+            for method, url, data in requests
+            if method == "POST" and url.endswith("/issues/7/comments")
+        ]
+        self.assertEqual(len(summary_posts), 1)
+        self.assertIn("Fixed now.", summary_posts[0])
 
     def test_main_posts_inline_review_and_summary_excludes_inline_issues(self):
         requests = []
@@ -1055,6 +1163,51 @@ class AiReviewScriptTest(unittest.TestCase):
             if r[0] == "POST" and r[1].endswith("/replies")
         ]
         self.assertEqual(reply_posts, [])
+
+    def test_catch_up_replies_stops_when_wall_clock_budget_exceeded(self):
+        requests = []
+
+        def fake_opener(req, timeout=0):
+            requests.append((req.get_method(), req.full_url))
+            raise AssertionError(
+                f"unexpected network request: {req.get_method()} {req.full_url}"
+            )
+
+        comments = [
+            {
+                "id": 10,
+                "body": "Please fix.\n\n<!-- ai-review:inline -->",
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "path": "a.py",
+                "line": 1,
+                "side": "RIGHT",
+                "created_at": "2027-01-01T00:00:01Z",
+            },
+            {
+                "id": 11,
+                "in_reply_to_id": 10,
+                "body": "why?",
+                "user": {"login": "alice", "type": "User"},
+                "author_association": "OWNER",
+                "created_at": "2027-01-01T00:00:02Z",
+            },
+        ]
+        # First call sets the start timestamp; the next check is past budget.
+        times = iter([0.0, self.script.MAX_CATCHUP_SECONDS + 1.0])
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            self.script.catch_up_replies(
+                base_url="https://api.github.com/repos/owner/repo",
+                number="7",
+                token="t",
+                pr={"title": "Fix", "body": "", "user": {"login": "owner"}},
+                comments=comments,
+                api_key="oc-key",
+                model="m",
+                opener=fake_opener,
+                clock=lambda: next(times),
+            )
+        self.assertEqual(requests, [])
+        self.assertIn("Warning", stderr.getvalue())
 
     def test_main_catch_up_failure_does_not_change_exit_or_stop_others(self):
         requests = []

@@ -17,6 +17,20 @@ class WorkflowFilesTest(unittest.TestCase):
                        "issues: write"):
             self.assertIn(needle, text)
 
+    def test_reusable_workflows_define_no_concurrency(self):
+        for name in ("review.yml", "reply.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text()
+            self.assertNotIn("concurrency:", text, name)
+
+    def test_readme_caller_template_keeps_per_pr_concurrency(self):
+        text = (ROOT / "README.md").read_text()
+        self.assertIn(
+            "group: ai-review-${{ github.event.pull_request.number || "
+            "github.event.issue.number }}",
+            text,
+        )
+        self.assertIn("cancel-in-progress: true", text)
+
     def test_readme_documents_new_triggers(self):
         text = (ROOT / "README.md").read_text()
         for needle in ("issue_comment", "pull_request_review_comment", "reply.yml", "mention"):

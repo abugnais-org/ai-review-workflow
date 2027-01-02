@@ -36,9 +36,6 @@ jobs:
   ai-reply:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency:
-      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
         with:

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -22,6 +23,7 @@ INLINE_MARKER = "<!-- ai-review:inline -->"
 DEFAULT_MENTION = "@ai-review"
 MAX_CONTEXT_CHARS = 20000
 MAX_CATCHUP_REPLIES = 10
+MAX_CATCHUP_SECONDS = 120.0
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 SYSTEM_PROMPT = (
@@ -596,15 +598,15 @@ def split_inline_issues(
     return inline_issues, summary_issues
 
 
-def post_inline_review(
+def delete_stale_inline_threads(
     *,
     base_url: str,
     number: str,
     token: str,
-    issues: list[dict],
     existing_comments: list[dict],
     opener=urlopen,
 ) -> None:
+    del number  # Comment deletion is addressed by comment id, not PR number.
     for thread in bot_inline_threads(existing_comments):
         if thread_has_human_reply(thread):
             continue
@@ -617,6 +619,16 @@ def post_inline_review(
             method="DELETE",
             opener=opener,
         )
+
+
+def post_inline_review(
+    *,
+    base_url: str,
+    number: str,
+    token: str,
+    issues: list[dict],
+    opener=urlopen,
+) -> None:
     payload = {
         "event": "COMMENT",
         "body": f"{INLINE_MARKER}\nInline review comments.",
@@ -649,6 +661,7 @@ def catch_up_replies(
     api_key: str,
     model: str,
     opener=urlopen,
+    clock=time.monotonic,
 ) -> None:
     candidates: list[list[dict]] = []
     for thread in bot_inline_threads(comments):
@@ -658,7 +671,15 @@ def catch_up_replies(
         if _is_bot_comment(last) or not is_trusted_author(last, pr):
             continue
         candidates.append(thread)
+    start = clock()
     for thread in candidates[:MAX_CATCHUP_REPLIES]:
+        if clock() - start >= MAX_CATCHUP_SECONDS:
+            print(
+                "Warning: skipping remaining catch-up replies after "
+                f"{MAX_CATCHUP_SECONDS:g}s wall-clock budget.",
+                file=sys.stderr,
+            )
+            break
         try:
             root_id = thread[0].get("id")
             if root_id is None:
@@ -812,6 +833,19 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
         inline_issues, summary_issues = split_inline_issues(
             files, review["issues"], thread_positions(kept)
         )
+        try:
+            delete_stale_inline_threads(
+                base_url=base_url,
+                number=number,
+                token=token,
+                existing_comments=review_comments,
+                opener=opener,
+            )
+        except Exception as exc:
+            print(
+                f"Warning: could not delete stale inline comments: {exc}",
+                file=sys.stderr,
+            )
         if inline_issues:
             try:
                 post_inline_review(
@@ -819,7 +853,6 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
                     number=number,
                     token=token,
                     issues=inline_issues,
-                    existing_comments=review_comments,
                     opener=opener,
                 )
             except Exception as exc:
