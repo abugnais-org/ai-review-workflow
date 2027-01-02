@@ -2366,9 +2366,7 @@ class AiReviewScriptTest(unittest.TestCase):
             opener=fake_opener,
         )
         self.assertTrue(result.endswith("...[truncated]"))
-        self.assertLessEqual(
-            len(result), self.script.MAX_TOOL_RESULT_CHARS + len("\n...[truncated]")
-        )
+        self.assertLessEqual(len(result), self.script.MAX_TOOL_RESULT_CHARS)
 
     def _tool_main_opener(self, requests, model_responses, files_content=None):
         model_calls = []
@@ -2489,6 +2487,156 @@ class AiReviewScriptTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr.getvalue())
         self.assertEqual(len(model_calls), 2)
         self.assertIn("TOOL BUDGET EXHAUSTED", model_calls[1])
+
+
+    def test_execute_tool_read_file_rejects_large_or_binary_and_bad_paths(self):
+        requests = []
+
+        def fake_opener(req, timeout=0):
+            requests.append(req.full_url)
+            return _FakeResponse({"encoding": "none", "content": "", "size": 2000000})
+
+        for path in ("/etc/passwd", "a\\b", "a/./b", "../x", ""):
+            result = self.script.execute_tool_call(
+                tool="read_file", arguments={"path": path},
+                base_url="https://api.github.com/repos/o/r", repo="o/r",
+                token="t", head_sha="headsha", opener=fake_opener,
+            )
+            self.assertTrue(result.startswith("Error:"), path)
+        self.assertEqual(requests, [])
+        big = self.script.execute_tool_call(
+            tool="read_file", arguments={"path": "big.bin"},
+            base_url="https://api.github.com/repos/o/r", repo="o/r",
+            token="t", head_sha="headsha", opener=fake_opener,
+        )
+        self.assertTrue(big.startswith("Error:"))
+        self.assertIn("binary or too large", big)
+        good_content = base64.b64encode(b"x\ny\n").decode()
+        bad_range = self.script.execute_tool_call(
+            tool="read_file", arguments={"path": "a.py", "start_line": 0},
+            base_url="https://api.github.com/repos/o/r", repo="o/r",
+            token="t", head_sha="headsha",
+            opener=lambda req, timeout=0: _FakeResponse({"content": good_content}),
+        )
+        self.assertIn("start_line", bad_range)
+
+    def test_execute_tool_list_files_caps_at_max_paths(self):
+        tree = [{"path": f"f{i}.py", "type": "blob"} for i in range(self.script.MAX_TREE_PATHS + 5)]
+
+        def fake_opener(req, timeout=0):
+            return _FakeResponse({"tree": tree, "truncated": False})
+
+        result = self.script.execute_tool_call(
+            tool="list_files", arguments={},
+            base_url="https://api.github.com/repos/o/r", repo="o/r",
+            token="t", head_sha="headsha", opener=fake_opener,
+        )
+        lines = result.splitlines()
+        self.assertEqual(len(lines), self.script.MAX_TREE_PATHS + 1)
+        self.assertEqual(lines[-1], "...[truncated]")
+
+    def test_execute_tool_search_code_empty_results(self):
+        def fake_opener(req, timeout=0):
+            return _FakeResponse({"items": []})
+
+        result = self.script.execute_tool_call(
+            tool="search_code", arguments={"query": "nothing"},
+            base_url="https://api.github.com/repos/o/r", repo="o/r",
+            token="t", head_sha="headsha", opener=fake_opener,
+        )
+        self.assertIn("(no matches)", result)
+        self.assertIn("default branch", result)
+
+    def test_main_tool_error_is_fed_back_to_model(self):
+        requests = []
+        final = json.dumps({"approved": True, "summary": "Looks good.", "issues": []})
+        tool_call = json.dumps(
+            {"tool_calls": [{"tool": "read_file", "arguments": {"path": "missing.py"}}]}
+        )
+        model_calls = []
+
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
+            if url == self.script.OPENCODE_CHAT_URL:
+                model_calls.append(data)
+                body = tool_call if len(model_calls) == 1 else final
+                return _FakeResponse({"choices": [{"message": {"content": body}}]})
+            if "/contents/" in path:
+                raise self.script.HTTPError(url, 404, "Not Found", {}, None)
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": "", "head": {"sha": "headsha"}})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse([{"filename": "a.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n ctx\n+new"}])
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        env = {"GITHUB_TOKEN": "gh-token", "GITHUB_REPOSITORY": "owner/repo",
+               "PR_NUMBER": "7", "OPENCODE_API_KEY": "oc-key"}
+        with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.main(env=env, opener=fake_opener)
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(len(model_calls), 2)
+        self.assertIn("TOOL_CALL_RESULTS", model_calls[1])
+        self.assertIn("Error:", model_calls[1])
+        self.assertIn("404", model_calls[1])
+
+    def test_main_tool_budget_exhausted_then_tool_call_fails_review(self):
+        requests = []
+        tool_call = json.dumps(
+            {"tool_calls": [{"tool": "read_file", "arguments": {"path": f"f{i}.txt"}} for i in range(4)]}
+        )
+        big = "y" * (self.script.MAX_TOOL_RESULT_CHARS + 500)
+        encoded = base64.b64encode(big.encode()).decode()
+
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if url == self.script.GITHUB_GRAPHQL_URL:
+                return _FakeResponse({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
+            if url == self.script.OPENCODE_CHAT_URL:
+                return _FakeResponse({"choices": [{"message": {"content": tool_call}}]})
+            if "/contents/" in path:
+                return _FakeResponse({"encoding": "base64", "content": encoded})
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": "", "head": {"sha": "headsha"}})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse([{"filename": "a.py", "status": "modified", "patch": "@@ -1,1 +1,2 @@\n ctx\n+new"}])
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        env = {"GITHUB_TOKEN": "gh-token", "GITHUB_REPOSITORY": "owner/repo",
+               "PR_NUMBER": "7", "OPENCODE_API_KEY": "oc-key"}
+        with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()) as stderr:
+            code = self.script.main(env=env, opener=fake_opener)
+        self.assertEqual(code, 1)
+        self.assertIn("tool-call budget", stderr.getvalue())
+        failure_posts = [
+            data for method, url, data in requests
+            if method == "POST" and url.endswith("/issues/7/comments")
+        ]
+        self.assertEqual(len(failure_posts), 1)
+        self.assertIn("AI Review: Error", failure_posts[0])
 
 
 class DiffAnnotationTest(unittest.TestCase):
