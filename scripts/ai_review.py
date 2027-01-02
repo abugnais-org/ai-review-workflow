@@ -81,6 +81,8 @@ def _http_json(
         raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(f"Network error contacting {url}: {exc}") from exc
+    if raw == b"":
+        return {}
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -481,12 +483,84 @@ def parse_review(raw: str) -> dict:
     return {"approved": approved, "summary": summary, "issues": issues}
 
 
-def format_comment(review: dict) -> str:
+def split_inline_issues(
+    files: list[dict],
+    issues: list[dict],
+    existing_positions: set[tuple[str, str, int]] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    valid_positions = diff_line_positions(files)
+    existing = existing_positions or set()
+    inline_issues: list[dict] = []
+    summary_issues: list[dict] = []
+    for issue in issues:
+        file = issue.get("file")
+        side = issue.get("side")
+        line = issue.get("line")
+        if (
+            isinstance(line, int)
+            and not isinstance(line, bool)
+            and side in {"LEFT", "RIGHT"}
+            and (side, line) in valid_positions.get(file, set())
+        ):
+            if (file, side, line) in existing:
+                continue
+            inline_issues.append(issue)
+        else:
+            summary_issues.append(issue)
+    return inline_issues, summary_issues
+
+
+def post_inline_review(
+    *,
+    base_url: str,
+    number: str,
+    token: str,
+    issues: list[dict],
+    existing_comments: list[dict],
+    opener=urlopen,
+) -> None:
+    for thread in bot_inline_threads(existing_comments):
+        if thread_has_human_reply(thread):
+            continue
+        root_id = thread[0].get("id")
+        if root_id is None:
+            continue
+        _github(
+            f"{base_url}/pulls/comments/{root_id}",
+            token,
+            method="DELETE",
+            opener=opener,
+        )
+    payload = {
+        "event": "COMMENT",
+        "body": f"{INLINE_MARKER}\nInline review comments.",
+        "comments": [
+            {
+                "path": issue["file"],
+                "line": issue["line"],
+                "side": issue["side"],
+                "body": f"{issue['comment']}\n\n{INLINE_MARKER}",
+            }
+            for issue in issues
+        ],
+    }
+    _github(
+        f"{base_url}/pulls/{number}/reviews",
+        token,
+        method="POST",
+        payload=payload,
+        opener=opener,
+    )
+
+
+def format_comment(review: dict, *, issues: list[dict] | None = None) -> str:
+    if issues is None:
+        issues = review["issues"]
     status = "Approved" if review["approved"] else "Changes Requested"
     lines = [COMMENT_MARKER, f"## AI Review: {status}", "", review["summary"]]
-    if review["issues"]:
+    if issues:
         lines.extend(["", "### Issues"])
-        for issue in review["issues"]:
+        for issue in issues:
             location = f" `{issue['file']}`" if issue["file"] else ""
             lines.append(
                 f"- **{issue['severity']}**{location}: {issue['comment']}"
@@ -573,22 +647,54 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
             token,
             opener=opener,
         )
+        review_comments = _github_paginated(
+            f"{base_url}/pulls/{number}/comments?per_page=100",
+            token,
+            opener=opener,
+        )
+        kept = [
+            thread
+            for thread in bot_inline_threads(review_comments)
+            if thread_has_human_reply(thread)
+        ]
         diff = build_diff(files)
         prompt = build_prompt(
             title=str(pr.get("title") or ""),
             body=str(pr.get("body") or ""),
             files=files,
             diff=diff,
+            prior_threads=cap_context(
+                "\n\n".join(format_thread_text(thread) for thread in kept)
+            ),
         )
         raw_review = _call_model(
             prompt, api_key=api_key, model=model, opener=opener
         )
         review = parse_review(raw_review)
+        inline_issues, summary_issues = split_inline_issues(
+            files, review["issues"], thread_positions(kept)
+        )
+        if inline_issues:
+            try:
+                post_inline_review(
+                    base_url=base_url,
+                    number=number,
+                    token=token,
+                    issues=inline_issues,
+                    existing_comments=review_comments,
+                    opener=opener,
+                )
+            except Exception as exc:
+                print(
+                    f"Warning: could not post inline review comments: {exc}",
+                    file=sys.stderr,
+                )
+                summary_issues = summary_issues + inline_issues
         upsert_comment(
             base_url=base_url,
             number=number,
             token=token,
-            body=format_comment(review),
+            body=format_comment(review, issues=summary_issues),
             opener=opener,
         )
     except (RuntimeError, ValueError) as exc:

@@ -126,6 +126,8 @@ class AiReviewScriptTest(unittest.TestCase):
                         }
                     ]
                 )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "GET":
                 return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "POST":
@@ -189,6 +191,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse(
                     [{"filename": "spotify_taste/cli.py", "patch": "+new"}]
                 )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "GET":
                 return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "POST":
@@ -259,6 +263,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 )
                 page = int(params.get("page", "1"))
                 return _FakeResponse(pages.get(page, []))
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "GET":
                 return _FakeResponse(
                     [
@@ -317,6 +323,8 @@ class AiReviewScriptTest(unittest.TestCase):
                 return _FakeResponse({"title": "Fix", "body": ""})
             if path.endswith("/pulls/7/files"):
                 return _FakeResponse([{"filename": "a.py", "patch": "+x"}])
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "GET":
                 return _FakeResponse([])
             if path.endswith("/issues/7/comments") and method == "POST":
@@ -378,6 +386,344 @@ class AiReviewScriptTest(unittest.TestCase):
         bare = self.script.build_prompt(**base)
         self.assertNotIn("EXISTING REVIEW THREADS", bare)
         self.assertIn('"line"', bare)
+
+    def test_http_json_returns_empty_dict_for_empty_body(self):
+        class _Empty:
+            def read(self):
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        self.assertEqual(
+            self.script._http_json(
+                "https://x.test/a", opener=lambda req, timeout=0: _Empty()
+            ),
+            {},
+        )
+
+    def test_split_inline_issues_validates_and_suppresses(self):
+        files = [
+            {
+                "filename": "a.py",
+                "patch": "@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n",
+            }
+        ]
+        issues = [
+            {"file": "a.py", "severity": "medium", "comment": "inline ok",
+             "line": 2, "side": "RIGHT"},
+            {"file": "a.py", "severity": "medium", "comment": "discussed",
+             "line": 1, "side": "RIGHT"},
+            {"file": "a.py", "severity": "medium", "comment": "out of range",
+             "line": 99, "side": "RIGHT"},
+            {"file": "a.py", "severity": "medium", "comment": "no line",
+             "line": None, "side": None},
+            {"file": "z.py", "severity": "medium", "comment": "unknown file",
+             "line": 1, "side": "RIGHT"},
+        ]
+        inline, summary = self.script.split_inline_issues(
+            files, issues, {("a.py", "RIGHT", 1)}
+        )
+        self.assertEqual([i["comment"] for i in inline], ["inline ok"])
+        self.assertEqual(
+            {i["comment"] for i in summary},
+            {"out of range", "no line", "unknown file"},
+        )
+
+    def test_post_inline_review_deletes_stale_and_posts_review(self):
+        requests = []
+
+        def fake_opener(req, timeout=0):
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((req.get_method(), req.full_url, data))
+            if req.get_method() == "DELETE":
+                return _FakeResponse({})
+            if req.full_url.endswith("/pulls/7/reviews"):
+                return _FakeResponse({"id": 1})
+            raise AssertionError(req.full_url)
+
+        existing = [
+            {"id": 10, "body": "old\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 2, "side": "RIGHT"},
+            {"id": 20, "body": "kept\n\n<!-- ai-review:inline -->",
+             "user": {"login": "github-actions[bot]", "type": "Bot"},
+             "path": "a.py", "line": 3, "side": "RIGHT"},
+            {"id": 21, "in_reply_to_id": 20, "body": "I'll fix",
+             "user": {"login": "alice", "type": "User"}},
+        ]
+        issues = [
+            {"file": "a.py", "severity": "medium", "comment": "new",
+             "line": 3, "side": "RIGHT"}
+        ]
+        self.script.post_inline_review(
+            base_url="https://api.github.com/repos/o/r",
+            number="7",
+            token="t",
+            issues=issues,
+            existing_comments=existing,
+            opener=fake_opener,
+        )
+        self.assertEqual(
+            [r for r in requests if r[0] == "DELETE"],
+            [("DELETE", "https://api.github.com/repos/o/r/pulls/comments/10", "")],
+        )
+        payload = json.loads([r[2] for r in requests if r[0] == "POST"][0])
+        self.assertEqual(payload["event"], "COMMENT")
+        c = payload["comments"][0]
+        self.assertEqual((c["path"], c["line"], c["side"]), ("a.py", 3, "RIGHT"))
+        self.assertIn("<!-- ai-review:inline -->", c["body"])
+
+    def test_main_posts_inline_review_and_summary_excludes_inline_issues(self):
+        requests = []
+        review_json = json.dumps(
+            {
+                "approved": True,
+                "summary": "Looks good.",
+                "issues": [
+                    {"file": "a.py", "comment": "inline issue", "line": 2},
+                    {"file": "a.py", "comment": "general issue"},
+                ],
+            }
+        )
+
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": ""})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse(
+                    [
+                        {
+                            "filename": "a.py",
+                            "status": "modified",
+                            "patch": "@@ -1,1 +1,2 @@\n ctx\n+new",
+                        }
+                    ]
+                )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/pulls/7/reviews") and method == "POST":
+                return _FakeResponse({"id": 1})
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            if url == self.script.OPENCODE_CHAT_URL:
+                return _FakeResponse(
+                    {"choices": [{"message": {"content": review_json}}]}
+                )
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with (
+            patch("sys.stdout", new=io.StringIO()),
+            patch("sys.stderr", new=io.StringIO()) as stderr,
+        ):
+            code = self.script.main(env=env, opener=fake_opener)
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        review_posts = [
+            r
+            for r in requests
+            if r[0] == "POST" and r[1].endswith("/pulls/7/reviews")
+        ]
+        self.assertEqual(len(review_posts), 1)
+        payload = json.loads(review_posts[0][2])
+        self.assertTrue(
+            payload["comments"][0]["body"].startswith("inline issue")
+        )
+        summary_posts = [
+            r
+            for r in requests
+            if r[0] == "POST" and r[1].endswith("/issues/7/comments")
+        ]
+        self.assertEqual(len(summary_posts), 1)
+        self.assertNotIn("inline issue", summary_posts[0][2])
+        self.assertIn("general issue", summary_posts[0][2])
+
+    def test_main_includes_kept_threads_in_prompt_and_suppresses_existing_position(
+        self,
+    ):
+        requests = []
+        review_json = json.dumps(
+            {
+                "approved": True,
+                "summary": "Looks good.",
+                "issues": [
+                    {
+                        "file": "a.py",
+                        "severity": "medium",
+                        "comment": "dup issue",
+                        "line": 1,
+                        "side": "RIGHT",
+                    }
+                ],
+            }
+        )
+        existing_comments = [
+            {
+                "id": 1,
+                "body": "Use helper.\n\n<!-- ai-review:inline -->",
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "path": "a.py",
+                "line": 1,
+                "side": "RIGHT",
+                "created_at": "t1",
+            },
+            {
+                "id": 5,
+                "in_reply_to_id": 1,
+                "body": "human says fixed",
+                "user": {"login": "alice", "type": "User"},
+                "created_at": "t2",
+            },
+        ]
+
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": ""})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse(
+                    [
+                        {
+                            "filename": "a.py",
+                            "status": "modified",
+                            "patch": "@@ -1,1 +1,2 @@\n ctx\n+new",
+                        }
+                    ]
+                )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse(existing_comments)
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            if url == self.script.OPENCODE_CHAT_URL:
+                return _FakeResponse(
+                    {"choices": [{"message": {"content": review_json}}]}
+                )
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with (
+            patch("sys.stdout", new=io.StringIO()),
+            patch("sys.stderr", new=io.StringIO()) as stderr,
+        ):
+            code = self.script.main(env=env, opener=fake_opener)
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        model_requests = [
+            data
+            for _, url, data in requests
+            if url == self.script.OPENCODE_CHAT_URL
+        ]
+        self.assertEqual(len(model_requests), 1)
+        self.assertIn("human says fixed", model_requests[0])
+        self.assertIn("EXISTING REVIEW THREADS", model_requests[0])
+        self.assertFalse(
+            any(
+                r[0] == "POST" and r[1].endswith("/pulls/7/reviews")
+                for r in requests
+            )
+        )
+        summary_posts = [
+            r[2]
+            for r in requests
+            if r[0] == "POST" and r[1].endswith("/issues/7/comments")
+        ]
+        self.assertEqual(len(summary_posts), 1)
+        self.assertNotIn("dup issue", summary_posts[0])
+
+    def test_main_inline_post_failure_falls_back_to_summary(self):
+        requests = []
+        review_json = json.dumps(
+            {
+                "approved": True,
+                "summary": "Looks good.",
+                "issues": [
+                    {"file": "a.py", "comment": "inline issue", "line": 2},
+                    {"file": "a.py", "comment": "general issue"},
+                ],
+            }
+        )
+
+        def fake_opener(req, timeout=0):
+            method = req.get_method()
+            url = req.full_url
+            data = req.data.decode("utf-8") if req.data else ""
+            requests.append((method, url, data))
+            path = url.split("?", 1)[0]
+            if path.endswith("/pulls/7"):
+                return _FakeResponse({"title": "Fix", "body": ""})
+            if path.endswith("/pulls/7/files"):
+                return _FakeResponse(
+                    [
+                        {
+                            "filename": "a.py",
+                            "status": "modified",
+                            "patch": "@@ -1,1 +1,2 @@\n ctx\n+new",
+                        }
+                    ]
+                )
+            if path.endswith("/pulls/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/pulls/7/reviews") and method == "POST":
+                raise self.script.URLError("boom")
+            if path.endswith("/issues/7/comments") and method == "GET":
+                return _FakeResponse([])
+            if path.endswith("/issues/7/comments") and method == "POST":
+                return _FakeResponse({"id": 2})
+            if url == self.script.OPENCODE_CHAT_URL:
+                return _FakeResponse(
+                    {"choices": [{"message": {"content": review_json}}]}
+                )
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "PR_NUMBER": "7",
+            "OPENCODE_API_KEY": "oc-key",
+        }
+        with (
+            patch("sys.stdout", new=io.StringIO()),
+            patch("sys.stderr", new=io.StringIO()) as stderr,
+        ):
+            code = self.script.main(env=env, opener=fake_opener)
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        summary_posts = [
+            r[2]
+            for r in requests
+            if r[0] == "POST" and r[1].endswith("/issues/7/comments")
+        ]
+        self.assertEqual(len(summary_posts), 1)
+        self.assertIn("inline issue", summary_posts[0])
+        self.assertIn("general issue", summary_posts[0])
+        self.assertIn("Warning", stderr.getvalue())
 
 
 class DiffAnnotationTest(unittest.TestCase):
