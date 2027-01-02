@@ -30,7 +30,7 @@ permissions:
 jobs:
   ai-review:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - name: Reject fork pull requests
         if: inputs.reject_forks && github.event.pull_request.head.repo.full_name != github.repository

@@ -83,10 +83,12 @@ Both reusable workflows (`review.yml`, `reply.yml`) accept:
 - Fetches PR metadata and changed files via the GitHub API (paginated), and fails closed if the diff exceeds 60,000 characters.
 - Treats unrecognized issue severities as high/blocking.
 - Skips Dependabot PRs with a passing check because GitHub does not provide repository secrets to Dependabot-triggered workflows.
-- Posts inline review comments as a single `COMMENT` review for issues that can be anchored to a diff line (each body marked with `<!-- ai-review:inline -->`). On every review run, stale bot inline comments without a human reply are removed (even when the review has no new inline issues); threads with human replies are kept.
-- Includes existing bot-started inline threads in the review prompt and does not re-raise issues already discussed there.
+- Posts inline review comments as a single `COMMENT` review for issues that can be anchored to a diff line (each body marked with `<!-- ai-review:inline -->`). Bot-started inline threads stay open across review runs until resolved; new inline issues are not posted at positions that already have an open bot thread.
+- Includes open bot-started inline threads (each labelled `THREAD <root comment id>`) in the review prompt and does not re-raise issues already discussed there. The reviewer reports, in `resolved_threads`, the ids of threads whose raised issue is already fixed in the current diff (no human reply required).
+- On an approved review run, bot-started inline threads listed in `resolved_threads` are resolved automatically (GraphQL `resolveReviewThread`); threads whose issue is still outstanding (e.g. a skipped minor issue), human-started threads, and already-resolved threads are left open for the author to resolve manually. Resolution is best-effort and never changes the verdict or exit code.
 - Posts/updates the summary PR comment marked with `<!-- ai-review -->` for the approval status and any issues that are not inline, and fails the check on requested changes or reviewer/API errors.
 - Catches up on unanswered human replies in bot-started inline threads (best effort, capped by count and a wall-clock budget); these replies do not change the review check result.
+- OpenCode model calls retry up to 3 attempts with a short linear backoff on network/read timeouts and HTTP 408/429/5xx responses (e.g. an upstream 504); other client errors and empty/invalid responses are not retried.
 
 ### Reply runs (`reply.yml`, comment events)
 

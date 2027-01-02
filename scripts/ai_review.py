@@ -15,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 OPENCODE_CHAT_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
+GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 OPENCODE_USER_AGENT = "spotify-taste-playlist-ai-review/0.1.0"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 MAX_DIFF_CHARS = 60000
@@ -24,6 +25,8 @@ DEFAULT_MENTION = "@ai-review"
 MAX_CONTEXT_CHARS = 20000
 MAX_CATCHUP_REPLIES = 10
 MAX_CATCHUP_SECONDS = 120.0
+MAX_MODEL_ATTEMPTS = 3
+MODEL_RETRY_BACKOFF_SECONDS = 2.0
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 SYSTEM_PROMPT = (
@@ -56,11 +59,16 @@ Return valid JSON with this exact shape:
       "line": 42,
       "side": "RIGHT" | "LEFT"
     }
-  ]
+  ],
+  "resolved_threads": [123]
 }
 Include "line" and "side" only when the issue anchors to an annotated diff
 line (the number shown next to the diff line; "RIGHT" for the new file,
 "LEFT" for the old file), and omit both fields otherwise.
+"resolved_threads" lists the numeric ids of the existing review threads shown
+above (THREAD <id>) whose raised issue is already fixed in the current diff,
+even if nobody replied to them; use an empty list when none. Never list a
+thread whose issue is still outstanding, and never invent ids.
 Set approved to false if any issue requires changes before merging."""
 
 
@@ -68,6 +76,10 @@ class GitHubHttpError(RuntimeError):
     def __init__(self, message: str, status: int):
         super().__init__(message)
         self.status = status
+
+
+class NetworkError(RuntimeError):
+    pass
 
 
 def _http_json(
@@ -101,7 +113,7 @@ def _http_json(
             f"HTTP {exc.code} from {url}: {detail}", exc.code
         ) from exc
     except (URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"Network error contacting {url}: {exc}") from exc
+        raise NetworkError(f"Network error contacting {url}: {exc}") from exc
     if raw == b"":
         return {}
     try:
@@ -168,6 +180,168 @@ def _github_paginated(
         page += 1
 
 
+REVIEW_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          comments(first: 1) { nodes { databaseId } }
+        }
+      }
+    }
+  }
+}
+"""
+
+RESOLVE_THREAD_MUTATION = """
+mutation($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) {
+    thread { isResolved }
+  }
+}
+"""
+
+
+def _github_graphql(
+    token: str,
+    query: str,
+    variables: dict | None = None,
+    *,
+    opener=urlopen,
+) -> dict:
+    payload: dict = {"query": query}
+    if variables:
+        payload["variables"] = variables
+    response = _http_json(
+        GITHUB_GRAPHQL_URL,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        payload=payload,
+        opener=opener,
+    )
+    if not isinstance(response, dict):
+        raise RuntimeError("GitHub GraphQL returned an unexpected payload.")
+    if response.get("errors"):
+        raise RuntimeError(f"GitHub GraphQL error: {response['errors']}")
+    data = response.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def fetch_review_threads(
+    *, repo: str, number: str, token: str, opener=urlopen
+) -> dict[int, dict]:
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        raise ValueError(f"Invalid repository name: {repo!r}")
+    threads: dict[int, dict] = {}
+    after: str | None = None
+    while True:
+        variables: dict = {"owner": owner, "name": name, "number": int(number)}
+        if after:
+            variables["after"] = after
+        data = _github_graphql(
+            token, REVIEW_THREADS_QUERY, variables, opener=opener
+        )
+        repository = data.get("repository")
+        pull_request = (
+            repository.get("pullRequest")
+            if isinstance(repository, dict)
+            else None
+        )
+        review_threads = (
+            pull_request.get("reviewThreads")
+            if isinstance(pull_request, dict)
+            else None
+        )
+        if not isinstance(review_threads, dict):
+            break
+        nodes = review_threads.get("nodes")
+        if isinstance(nodes, list):
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                thread_id = node.get("id")
+                comments = node.get("comments")
+                comment_nodes = (
+                    comments.get("nodes") if isinstance(comments, dict) else None
+                )
+                root_id = None
+                if comment_nodes and isinstance(comment_nodes, list) and isinstance(comment_nodes[0], dict):
+                    root_id = comment_nodes[0].get("databaseId")
+                if isinstance(root_id, bool) or not isinstance(root_id, int):
+                    continue
+                if not isinstance(thread_id, str) or not thread_id:
+                    continue
+                threads[root_id] = {
+                    "thread_id": thread_id,
+                    "is_resolved": bool(node.get("isResolved")),
+                }
+        page_info = review_threads.get("pageInfo")
+        if not isinstance(page_info, dict) or not page_info.get("hasNextPage"):
+            break
+        after = page_info.get("endCursor")
+        if not isinstance(after, str) or not after:
+            break
+    return threads
+
+
+def resolve_review_thread(*, token: str, thread_id: str, opener=urlopen) -> None:
+    _github_graphql(
+        token, RESOLVE_THREAD_MUTATION, {"threadId": thread_id}, opener=opener
+    )
+
+
+def resolve_addressed_threads(
+    *,
+    repo: str,
+    number: str,
+    token: str,
+    review_comments: list[dict],
+    resolved_thread_ids: list[int],
+    thread_map: dict[int, dict] | None = None,
+    opener=urlopen,
+) -> None:
+    if not resolved_thread_ids:
+        return
+    bot_roots: set[int] = set()
+    for thread in bot_inline_threads(review_comments):
+        if not thread:
+            continue
+        root_id = thread[0].get("id")
+        if isinstance(root_id, bool) or not isinstance(root_id, int):
+            continue
+        bot_roots.add(root_id)
+    candidates = [rid for rid in resolved_thread_ids if rid in bot_roots]
+    if not candidates:
+        return
+    if thread_map is None:
+        thread_map = fetch_review_threads(
+            repo=repo, number=number, token=token, opener=opener
+        )
+    for root_id in candidates:
+        info = thread_map.get(root_id)
+        if not isinstance(info, dict) or info.get("is_resolved"):
+            continue
+        thread_id = info.get("thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            continue
+        try:
+            resolve_review_thread(token=token, thread_id=thread_id, opener=opener)
+        except Exception as exc:
+            print(
+                f"Warning: could not resolve review thread {root_id}: {exc}",
+                file=sys.stderr,
+            )
+
+
 def _call_model(
     prompt: str,
     *,
@@ -176,6 +350,7 @@ def _call_model(
     system_prompt: str = SYSTEM_PROMPT,
     json_mode: bool = True,
     opener=urlopen,
+    sleep_fn=None,
 ) -> str:
     payload = {
         "model": model,
@@ -187,17 +362,30 @@ def _call_model(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    response = _http_json(
-        OPENCODE_CHAT_URL,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "x-opencode-session": uuid.uuid4().hex,
-        },
-        payload=payload,
-        opener=opener,
-        timeout=300,
-    )
+    sleeper = sleep_fn or time.sleep
+    response = None
+    for attempt in range(MAX_MODEL_ATTEMPTS):
+        try:
+            response = _http_json(
+                OPENCODE_CHAT_URL,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "x-opencode-session": uuid.uuid4().hex,
+                },
+                payload=payload,
+                opener=opener,
+                timeout=300,
+            )
+            break
+        except NetworkError:
+            if attempt == MAX_MODEL_ATTEMPTS - 1:
+                raise
+        except GitHubHttpError as exc:
+            retryable = exc.status in {408, 429} or exc.status >= 500
+            if not retryable or attempt == MAX_MODEL_ATTEMPTS - 1:
+                raise
+        sleeper(MODEL_RETRY_BACKOFF_SECONDS * (attempt + 1))
     choices = response.get("choices") if isinstance(response, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise RuntimeError("OpenCode API returned no choices.")
@@ -568,7 +756,29 @@ def parse_review(raw: str) -> dict:
         )
     if any(issue["severity"] == "high" for issue in issues):
         approved = False
-    return {"approved": approved, "summary": summary, "issues": issues}
+    resolved_threads: list[int] = []
+    raw_resolved = data.get("resolved_threads") or []
+    if isinstance(raw_resolved, list):
+        for item in raw_resolved:
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, int):
+                value = item
+            elif isinstance(item, str):
+                try:
+                    value = int(item.strip())
+                except ValueError:
+                    continue
+            else:
+                continue
+            if value > 0 and value not in resolved_threads:
+                resolved_threads.append(value)
+    return {
+        "approved": approved,
+        "summary": summary,
+        "issues": issues,
+        "resolved_threads": resolved_threads,
+    }
 
 
 def split_inline_issues(
@@ -596,29 +806,6 @@ def split_inline_issues(
         else:
             summary_issues.append(issue)
     return inline_issues, summary_issues
-
-
-def delete_stale_inline_threads(
-    *,
-    base_url: str,
-    number: str,
-    token: str,
-    existing_comments: list[dict],
-    opener=urlopen,
-) -> None:
-    del number  # Comment deletion is addressed by comment id, not PR number.
-    for thread in bot_inline_threads(existing_comments):
-        if thread_has_human_reply(thread):
-            continue
-        root_id = thread[0].get("id")
-        if root_id is None:
-            continue
-        _github(
-            f"{base_url}/pulls/comments/{root_id}",
-            token,
-            method="DELETE",
-            opener=opener,
-        )
 
 
 def post_inline_review(
@@ -811,19 +998,43 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
             token,
             opener=opener,
         )
-        kept = [
-            thread
-            for thread in bot_inline_threads(review_comments)
-            if thread_has_human_reply(thread)
-        ]
+        try:
+            thread_map: dict[int, dict] | None = fetch_review_threads(
+                repo=repo, number=number, token=token, opener=opener
+            )
+        except Exception as exc:
+            print(
+                f"Warning: could not fetch review thread state: {exc}",
+                file=sys.stderr,
+            )
+            # Fall back to treating every bot thread as open; skip resolution.
+            thread_map = {}
+        open_threads: list[list[dict]] = []
+        for thread in bot_inline_threads(review_comments):
+            if not thread:
+                continue
+            root_id = thread[0].get("id")
+            info = (
+                thread_map.get(root_id)
+                if isinstance(thread_map, dict)
+                else None
+            )
+            if isinstance(info, dict) and info.get("is_resolved"):
+                continue
+            open_threads.append(thread)
+        prior_thread_text = "\n\n".join(
+            f"THREAD {thread[0].get('id')}:\n{format_thread_text(thread)}"
+            for thread in open_threads
+            if thread[0].get("id") is not None
+        )
         diff = build_diff(files)
         prompt = build_prompt(
             title=str(pr.get("title") or ""),
             body=str(pr.get("body") or ""),
             files=files,
             diff=diff,
-            prior_threads=cap_context(
-                "\n\n".join(format_thread_text(thread) for thread in kept)
+            prior_threads=(
+                cap_context(prior_thread_text) if prior_thread_text else ""
             ),
         )
         raw_review = _call_model(
@@ -831,21 +1042,8 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
         )
         review = parse_review(raw_review)
         inline_issues, summary_issues = split_inline_issues(
-            files, review["issues"], thread_positions(kept)
+            files, review["issues"], thread_positions(open_threads)
         )
-        try:
-            delete_stale_inline_threads(
-                base_url=base_url,
-                number=number,
-                token=token,
-                existing_comments=review_comments,
-                opener=opener,
-            )
-        except Exception as exc:
-            print(
-                f"Warning: could not delete stale inline comments: {exc}",
-                file=sys.stderr,
-            )
         if inline_issues:
             try:
                 post_inline_review(
@@ -904,6 +1102,23 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
             f"Warning: could not post catch-up replies: {exc}",
             file=sys.stderr,
         )
+
+    if review["approved"] and review.get("resolved_threads"):
+        try:
+            resolve_addressed_threads(
+                repo=repo,
+                number=number,
+                token=token,
+                review_comments=review_comments,
+                resolved_thread_ids=review["resolved_threads"],
+                thread_map=thread_map,
+                opener=opener,
+            )
+        except Exception as exc:
+            print(
+                f"Warning: could not resolve addressed review threads: {exc}",
+                file=sys.stderr,
+            )
 
     if review["approved"]:
         print("AI Review: Approved")
