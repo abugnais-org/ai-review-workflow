@@ -5,6 +5,7 @@ Posts a single PR comment (updated on each run) and exits 0 only when the
 model approves the diff, so it can be required as a CI status check.
 """
 
+import base64
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 import time
 import uuid
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 OPENCODE_CHAT_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
@@ -27,6 +29,12 @@ MAX_CATCHUP_REPLIES = 10
 MAX_CATCHUP_SECONDS = 120.0
 MAX_MODEL_ATTEMPTS = 3
 MODEL_RETRY_BACKOFF_SECONDS = 2.0
+MAX_TOOL_ROUNDS = 8
+MAX_TOOL_CALLS_PER_ROUND = 5
+MAX_TOOL_RESULT_CHARS = 20000
+MAX_TOOL_TOTAL_CHARS = 60000
+MAX_TREE_PATHS = 500
+MAX_SEARCH_RESULTS = 20
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 SYSTEM_PROMPT = (
@@ -47,7 +55,20 @@ REPLY_SYSTEM_PROMPT = (
 )
 
 OUTPUT_FORMAT = """\
-Return valid JSON with this exact shape:
+You may inspect the repository before reviewing. Read-only tools are available
+against the pull request head commit: read_file(path, start_line?, end_line?),
+search_code(query), list_files(prefix?). The repository token stays server-side.
+
+To call tools, respond with JSON containing only tool_calls (up to 5 per reply):
+{
+  "tool_calls": [
+    {"tool": "read_file", "arguments": {"path": "path/to/file", "start_line": 1, "end_line": 80}},
+    {"tool": "search_code", "arguments": {"query": "text to find"}},
+    {"tool": "list_files", "arguments": {"prefix": "optional/prefix"}}
+  ]
+}
+After receiving TOOL_CALL_RESULTS you may request more tools or return the final
+review JSON. When you have enough context, return valid JSON with this exact shape:
 {
   "approved": true or false,
   "summary": "2-5 sentence summary of the review",
@@ -394,6 +415,231 @@ def _call_model(
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("OpenCode API returned an empty review.")
     return content.strip()
+
+
+
+
+def _strip_code_fences(raw: str) -> str:
+    text = raw.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
+    return text
+
+
+def _extract_tool_calls(data: dict) -> list[dict]:
+    raw_calls = data.get("tool_calls")
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return []
+    calls: list[dict] = []
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            continue
+        tool = item.get("tool") or item.get("name")
+        if not isinstance(tool, str) or not tool.strip():
+            continue
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                arguments = {}
+        if not isinstance(arguments, dict):
+            arguments = {}
+        calls.append({"tool": tool.strip(), "arguments": arguments})
+    return calls
+
+
+def _validate_tool_path(value: object, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        if allow_empty and value is None:
+            return ""
+        raise ValueError("path must be a string")
+    path = value.strip()
+    if not path:
+        if allow_empty:
+            return ""
+        raise ValueError("path must not be empty")
+    if path.startswith("/") or "\\" in path:
+        raise ValueError("path must be a relative POSIX path inside the repository")
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("path must not contain empty, '.' or '..' segments")
+    return path
+
+
+def _tool_read_file(
+    *,
+    base_url: str,
+    token: str,
+    head_sha: str,
+    arguments: dict,
+    opener=urlopen,
+) -> str:
+    path = _validate_tool_path(arguments.get("path"))
+    if not head_sha:
+        raise ValueError("pull request head commit is unavailable")
+    data = _github(
+        f"{base_url}/contents/{quote(path, safe='/')}?ref={quote(head_sha, safe='')}",
+        token,
+        opener=opener,
+    )
+    if isinstance(data, list):
+        raise ValueError(f"{path} is a directory; use list_files")
+    if not isinstance(data, dict):
+        raise ValueError("unexpected repository contents response")
+    encoded = data.get("content")
+    if not isinstance(encoded, str):
+        raise ValueError(
+            f"no text content returned for {path} (file may be binary or too large)"
+        )
+    try:
+        text = base64.b64decode(encoded).decode("utf-8", errors="replace")
+    except Exception as exc:
+        raise ValueError(f"could not decode {path}: {exc}") from exc
+    lines = text.splitlines()
+    start_line = arguments.get("start_line")
+    end_line = arguments.get("end_line")
+    start = 1
+    end = len(lines)
+    if start_line is not None:
+        if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+            raise ValueError("start_line must be a positive integer")
+        start = start_line
+    if end_line is not None:
+        if isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < 1:
+            raise ValueError("end_line must be a positive integer")
+        end = min(end_line, len(lines))
+    return "\n".join(lines[start - 1 : end])
+
+
+def _tool_search_code(
+    *,
+    repo: str,
+    token: str,
+    arguments: dict,
+    opener=urlopen,
+) -> str:
+    query = arguments.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string")
+    q = f"{query.strip()} repo:{repo}"
+    data = _http_json(
+        f"https://api.github.com/search/code?q={quote(q, safe='')}&per_page={MAX_SEARCH_RESULTS}",
+        headers={
+            "Accept": "application/vnd.github.text-match+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        opener=opener,
+    )
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("unexpected code search response")
+    lines: list[str] = []
+    for item in items[:MAX_SEARCH_RESULTS]:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        lines.append(f"- {path}")
+        matches = item.get("text_matches")
+        if isinstance(matches, list):
+            for match in matches[:2]:
+                fragment = match.get("fragment") if isinstance(match, dict) else None
+                if isinstance(fragment, str) and fragment.strip():
+                    lines.append("  " + " ".join(fragment.split())[:300])
+    return "\n".join(lines) if lines else "(no matches)"
+
+
+def _tool_list_files(
+    *,
+    base_url: str,
+    token: str,
+    head_sha: str,
+    arguments: dict,
+    opener=urlopen,
+) -> str:
+    raw_prefix = arguments.get("prefix")
+    prefix = ""
+    if raw_prefix is not None:
+        if not isinstance(raw_prefix, str):
+            raise ValueError("prefix must be a string")
+        stripped = raw_prefix.strip().rstrip("/")
+        prefix = _validate_tool_path(stripped, allow_empty=True) if stripped else ""
+    if not head_sha:
+        raise ValueError("pull request head commit is unavailable")
+    data = _github(
+        f"{base_url}/git/trees/{quote(head_sha, safe='')}?recursive=1",
+        token,
+        opener=opener,
+    )
+    tree = data.get("tree") if isinstance(data, dict) else None
+    if not isinstance(tree, list):
+        raise ValueError("unexpected git tree response")
+    paths: list[str] = []
+    for entry in tree:
+        if not isinstance(entry, dict) or entry.get("type") != "blob":
+            continue
+        path = entry.get("path")
+        if not isinstance(path, str):
+            continue
+        if prefix and not (path == prefix or path.startswith(prefix + "/")):
+            continue
+        paths.append(path)
+        if len(paths) >= MAX_TREE_PATHS:
+            break
+    truncated = (
+        bool(isinstance(data, dict) and data.get("truncated"))
+        or len(paths) >= MAX_TREE_PATHS
+    )
+    output = "\n".join(paths)
+    if truncated:
+        output = (output + "\n...[truncated]").lstrip("\n")
+    return output
+
+
+def execute_tool_call(
+    *,
+    tool: str,
+    arguments: dict,
+    base_url: str,
+    repo: str,
+    token: str,
+    head_sha: str,
+    opener=urlopen,
+) -> str:
+    try:
+        if tool == "read_file":
+            result = _tool_read_file(
+                base_url=base_url,
+                token=token,
+                head_sha=head_sha,
+                arguments=arguments,
+                opener=opener,
+            )
+        elif tool == "search_code":
+            result = _tool_search_code(
+                repo=repo, token=token, arguments=arguments, opener=opener
+            )
+        elif tool == "list_files":
+            result = _tool_list_files(
+                base_url=base_url,
+                token=token,
+                head_sha=head_sha,
+                arguments=arguments,
+                opener=opener,
+            )
+        else:
+            result = (
+                f"Error: unknown tool {tool!r}. "
+                "Available tools: read_file, search_code, list_files."
+            )
+    except Exception as exc:
+        result = f"Error: {exc}"
+    if len(result) > MAX_TOOL_RESULT_CHARS:
+        result = result[:MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
+    return result
 
 
 _HUNK_HEADER_RE = re.compile(
@@ -988,6 +1234,7 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
         pr = _github(f"{base_url}/pulls/{number}", token, opener=opener)
         if not isinstance(pr, dict):
             raise RuntimeError("GitHub returned an unexpected pull request payload.")
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
         files = _github_paginated(
             f"{base_url}/pulls/{number}/files?per_page=100",
             token,
@@ -1040,7 +1287,56 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
         raw_review = _call_model(
             prompt, api_key=api_key, model=model, opener=opener
         )
-        review = parse_review(raw_review)
+        tool_rounds = 0
+        tool_chars = 0
+        tool_budget_exhausted = False
+        while True:
+            data = _load_json_object(_strip_code_fences(raw_review))
+            calls = _extract_tool_calls(data)
+            if not calls:
+                review = parse_review(raw_review)
+                break
+            if tool_budget_exhausted or tool_rounds >= MAX_TOOL_ROUNDS:
+                raise ValueError(
+                    "review model did not return a final review within the tool-call budget"
+                )
+            tool_rounds += 1
+            results = []
+            for call in calls[:MAX_TOOL_CALLS_PER_ROUND]:
+                remaining = MAX_TOOL_TOTAL_CHARS - tool_chars
+                if remaining <= 0:
+                    break
+                result = execute_tool_call(
+                    tool=call["tool"],
+                    arguments=call["arguments"],
+                    base_url=base_url,
+                    repo=repo,
+                    token=token,
+                    head_sha=head_sha,
+                    opener=opener,
+                )
+                if len(result) > remaining:
+                    result = result[:remaining] + "\n...[truncated]"
+                tool_chars += len(result)
+                results.append(
+                    {
+                        "tool": call["tool"],
+                        "arguments": call["arguments"],
+                        "result": result,
+                    }
+                )
+            if results:
+                prompt += "\n\nTOOL_CALL_RESULTS:\n" + json.dumps(results)
+            if tool_chars >= MAX_TOOL_TOTAL_CHARS:
+                tool_budget_exhausted = True
+            if tool_budget_exhausted:
+                prompt += (
+                    "\n\nTOOL BUDGET EXHAUSTED: return the final review JSON now "
+                    "without requesting more tools."
+                )
+            raw_review = _call_model(
+                prompt, api_key=api_key, model=model, opener=opener
+            )
         inline_issues, summary_issues = split_inline_issues(
             files, review["issues"], thread_positions(open_threads)
         )
