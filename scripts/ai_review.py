@@ -1007,7 +1007,8 @@ def main(env: dict[str, str] | None = None, opener=urlopen) -> int:
                 f"Warning: could not fetch review thread state: {exc}",
                 file=sys.stderr,
             )
-            thread_map = None
+            # Fall back to treating every bot thread as open; skip resolution.
+            thread_map = {}
         open_threads: list[list[dict]] = []
         for thread in bot_inline_threads(review_comments):
             if not thread:
